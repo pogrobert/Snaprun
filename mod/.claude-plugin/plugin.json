@@ -6,7 +6,7 @@
     "decision_model": {
       "type": "string",
       "title": "Decision model",
-      "description": "The model ios_do uses to pick each action when the call names none: a Claude model (opus, sonnet, haiku) or jev (TypeSafe).",
+      "description": "The model ios_do uses to pick each action when the call names none: a Claude model (opus, sonnet, haiku), jev, openrouter:<model id> (any decision model on OpenRouter's Decisions API), or systemone:<model> (any System One provider; set systemone_url and its key).",
       "default": "opus"
     },
     "fallback_model": {
@@ -21,6 +21,31 @@
       "description": "For ios_do with model \"jev\": TypeSafe's Jev picks each action. Screen listings are sent to TypeSafe. Leave empty to use the TYPESAFE_API_KEY environment variable or the file ~/.config/snaprun/typesafe-key.",
       "sensitive": true,
       "default": ""
+    },
+    "systemone_url": {
+      "type": "string",
+      "title": "System One endpoint",
+      "description": "For decision models named systemone:<model>: the provider's System One URL, such as https://api.fastino.ai/v1/systemone.",
+      "default": ""
+    },
+    "systemone_api_key": {
+      "type": "string",
+      "title": "System One API key",
+      "description": "The key for systemone_url. Leave empty to use SYSTEMONE_API_KEY or ~/.config/snaprun/systemone-key.",
+      "sensitive": true,
+      "default": ""
+    },
+    "done_threshold": {
+      "type": "number",
+      "title": "Done threshold",
+      "description": "A decision model's probability at which the goal counts as reached (tuned on Jev: 0.8).",
+      "default": 0.8
+    },
+    "min_confidence": {
+      "type": "number",
+      "title": "Minimum confidence",
+      "description": "Below this confidence a decision model's pick goes to the fallback model (tuned on Jev: 0.3).",
+      "default": 0.3
     }
   }
 }

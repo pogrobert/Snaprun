@@ -432,12 +432,17 @@ type JevDecision =
   | { kind: 'act'; action: Action; option: string; confidence: number; probability: number; ms: number; tokens: number }
   | { kind: 'escalate'; why: string; ms: number; tokens: number }
 
-const JEV_DONE_AT = 0.8
-const JEV_MIN_CONFIDENCE = 0.3
+// Tuned on Jev (offline, 23 recorded screens): done at p ≥ 0.8, escalate under
+// confidence 0.3. Calibration differs per model, so both can be set per call.
+const DONE_AT = 0.8
+const MIN_CONFIDENCE = 0.3
 
-async function decideWithJev(
+/** A System One endpoint: where to send the request, the model, its key. */
+type SystemOne = { url: string; model: string; key: string; doneAt: number; minConfidence: number }
+
+async function decideSystemOne(
   $: EngineInterface,
-  key: string,
+  api: SystemOne,
   goal: string,
   success: string,
   steps: string[],
@@ -448,7 +453,7 @@ async function decideWithJev(
   const criteria: Record<string, string> = {}
   for (const [name, o] of options) criteria[name] = o.description
   const body = {
-    model: 'jev-latest',
+    model: api.model,
     state: { goal, success, steps_so_far: steps.length ? steps : ['(none)'], screen: screen.split('\n') },
     questions: {
       done: {
@@ -486,16 +491,16 @@ async function decideWithJev(
   const t = Date.now()
   let response
   try {
-    response = await $.http.fetch('https://api.typesafe.ai/v1/systemone', {
+    response = await $.http.fetch(api.url, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${api.key}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     })
   } catch (error) {
-    return { kind: 'escalate', why: `Jev request failed: ${String(error)}`, ms: Date.now() - t, tokens: 0 }
+    return { kind: 'escalate', why: `request failed: ${String(error)}`, ms: Date.now() - t, tokens: 0 }
   }
   const ms = Date.now() - t
-  if (!response.ok) return { kind: 'escalate', why: `Jev HTTP ${response.status}: ${response.text.slice(0, 120)}`, ms, tokens: 0 }
+  if (!response.ok) return { kind: 'escalate', why: `HTTP ${response.status}: ${response.text.slice(0, 120)}`, ms, tokens: 0 }
   const data = JSON.parse(response.text) as {
     answers: {
       done?: { noul: number }
@@ -513,9 +518,9 @@ async function decideWithJev(
     data.answers.done?.noul ?? 0,
     where?.choice === 'reached' ? (data.answers.is_target?.noul ?? 0) : 0,
   )
-  if (done >= JEV_DONE_AT) return { kind: 'done', probability: done, ms, tokens }
+  if (done >= api.doneAt) return { kind: 'done', probability: done, ms, tokens }
   const next = data.answers.next
-  if (!next) return { kind: 'escalate', why: 'Jev gave no choice', ms, tokens }
+  if (!next) return { kind: 'escalate', why: 'no choice in the answer', ms, tokens }
   let choice = next.choice
   if (where && where.confidence >= 0.4) {
     const move = options.get(choice)?.action.action
@@ -529,9 +534,9 @@ async function decideWithJev(
   }
   const picked = options.get(next.choice)
   const probability = next.probabilities[next.choice] ?? 0
-  if (!picked || next.choice === 'none') return { kind: 'escalate', why: 'Jev found no fitting action', ms, tokens }
-  if (next.confidence < JEV_MIN_CONFIDENCE)
-    return { kind: 'escalate', why: `Jev unsure (${next.choice}, confidence ${next.confidence.toFixed(2)})`, ms, tokens }
+  if (!picked || next.choice === 'none') return { kind: 'escalate', why: 'no fitting action', ms, tokens }
+  if (next.confidence < api.minConfidence)
+    return { kind: 'escalate', why: `unsure (${next.choice}, confidence ${next.confidence.toFixed(2)})`, ms, tokens }
   return { kind: 'act', action: picked.action, option: next.choice, confidence: next.confidence, probability, ms, tokens }
 }
 
@@ -539,9 +544,13 @@ async function decideWithJev(
 //
 // The goal loop asks one Decider per step. A model is named:
 //   opus | sonnet | haiku | a full Claude id   Claude, through the session's own account
-//   jev                                         TypeSafe's Jev (picks from code-built options)
-// Decision models that score options, as Jev does, plug in beside it. A
-// decider that is unsure answers "escalate", and the loop asks the fallback
+//   jev | jev:<model id>                        TypeSafe's Jev
+//   openrouter:<model id>                       any decision model on OpenRouter's Decisions API
+//   systemone:<model>                           any provider serving the System One format
+//                                               (URL and key from the plugin options)
+// Decision models answer typed questions with probabilities; Snaprun builds
+// the options from the screen and they pick (decideSystemOne). A decider
+// that is unsure answers "escalate", and the loop asks the fallback
 // model (plugin option fallback_model, default opus; "none" turns it off).
 
 type DecideContext = {
@@ -560,7 +569,7 @@ type Decision =
 
 type Decided = Decision & { ms: number; tokensIn: number; tokensOut: number }
 
-type Decider = { name: string } & ({ kind: 'claude'; model: string } | { kind: 'jev'; key: string })
+type Decider = { name: string } & ({ kind: 'claude'; model: string } | { kind: 'systemone'; api: SystemOne })
 
 function decisionPrompt(ctx: DecideContext): string {
   return (
@@ -595,8 +604,8 @@ async function complete(
 
 /** One decision: Jev picks from options; Claude answers with a JSON action. */
 async function decide($: EngineInterface, d: Decider, ctx: DecideContext): Promise<Decided> {
-  if (d.kind === 'jev') {
-    const r = await decideWithJev($, d.key, ctx.goal, ctx.success, ctx.steps, ctx.screen, ctx.canScroll)
+  if (d.kind === 'systemone') {
+    const r = await decideSystemOne($, d.api, ctx.goal, ctx.success, ctx.steps, ctx.screen, ctx.canScroll)
     const base = { ms: r.ms, tokensIn: r.tokens, tokensOut: 0 }
     if (r.kind === 'done') return { kind: 'done', note: `the success condition holds, p=${r.probability.toFixed(2)}`, ...base }
     if (r.kind === 'act')
@@ -646,13 +655,37 @@ async function resolveDecider(
   spec: string,
   options: Record<string, unknown>,
 ): Promise<Decider | string> {
-  if (spec === 'jev') {
+  const doneAt = Number(options.done_threshold) || DONE_AT
+  const minConfidence = Number(options.min_confidence) || MIN_CONFIDENCE
+  if (spec === 'jev' || spec.startsWith('jev:')) {
     const key = str(options.typesafe_api_key) || (await readKey($, 'typesafe', 'TYPESAFE_API_KEY'))
-    return key
-      ? { name: 'jev', kind: 'jev', key }
-      : 'No TypeSafe API key: set the plugin option typesafe_api_key, the TYPESAFE_API_KEY environment variable, or put the key in ~/.config/snaprun/typesafe-key.'
+    if (!key)
+      return 'No TypeSafe API key: set the plugin option typesafe_api_key, the TYPESAFE_API_KEY environment variable, or put the key in ~/.config/snaprun/typesafe-key.'
+    const model = spec.startsWith('jev:') ? spec.slice(4) : 'jev-latest'
+    return { name: spec, kind: 'systemone', api: { url: 'https://api.typesafe.ai/v1/systemone', model, key, doneAt, minConfidence } }
   }
-  if (spec.includes(':')) return `Unknown decision model "${spec}": use a Claude model (opus, sonnet, haiku) or jev.`
+  if (spec.startsWith('openrouter:')) {
+    // OpenRouter's Decisions API speaks the same System One format and serves
+    // dozens of decision models (Jev, GLiDE, Gemini Decision, OpenAI Luna
+    // Decisions, Liquid d1, Clef, Perplexity Decider…) with one key.
+    const model = spec.slice('openrouter:'.length)
+    if (!model) return 'Name the model after "openrouter:", like openrouter:<model id> (its decision models list).'
+    const key = await readKey($, 'openrouter', 'OPENROUTER_API_KEY')
+    if (!key) return 'No OpenRouter key: set OPENROUTER_API_KEY, or put the key in ~/.config/snaprun/openrouter-key.'
+    return { name: spec, kind: 'systemone', api: { url: 'https://openrouter.ai/api/alpha/decisions', model, key, doneAt, minConfidence } }
+  }
+  if (spec.startsWith('systemone:')) {
+    // Any provider that serves the System One format directly (Fastino GLiDE,
+    // Levanto Sage, Perplexity Decider, a self-hosted Clef…): its URL and key
+    // come from the plugin options.
+    const model = spec.slice('systemone:'.length)
+    const url = str(options.systemone_url)
+    if (!url) return 'systemone: needs the plugin option systemone_url (the provider\'s …/systemone endpoint).'
+    const key = str(options.systemone_api_key) || (await readKey($, 'systemone', 'SYSTEMONE_API_KEY'))
+    if (!key) return 'No key for systemone: set the plugin option systemone_api_key, SYSTEMONE_API_KEY, or ~/.config/snaprun/systemone-key.'
+    return { name: spec, kind: 'systemone', api: { url, model, key, doneAt, minConfidence } }
+  }
+  if (spec.includes(':')) return `Unknown decision model "${spec}": use a Claude model (opus, sonnet, haiku), jev, openrouter:<model id> or systemone:<model>.`
   return { name: spec, kind: 'claude', model: spec }
 }
 
@@ -900,8 +933,11 @@ export const register: Register = (on, options) => {
             type: 'string',
             description:
               'The decision model; default from the plugin option decision_model (opus). A Claude model (opus, sonnet, ' +
-              'haiku), or "jev" for TypeSafe\'s Jev, which picks from the screen\'s actions (fastest in tests; needs a ' +
-              'TypeSafe key; sends screens to TypeSafe; quote text to type in the goal). Steps it is unsure of go to the ' +
+              'haiku), or a decision model, which picks from the screen\'s actions with probabilities and is much ' +
+              'faster: jev (TypeSafe), openrouter:<model id> (any decision model on OpenRouter\'s Decisions API: Jev, ' +
+              'GLiDE, Gemini Decision, OpenAI Luna Decisions, Liquid d1, Clef, Perplexity Decider…), or ' +
+              'systemone:<model> (any System One provider, URL and key in plugin options). Decision models send ' +
+              'screens to their provider; quote text to type in the goal. Steps they are unsure of go to the ' +
               'fallback model (default opus).',
           },
           ...udidProperty,

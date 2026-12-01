@@ -290,6 +290,24 @@ Live, after porting v3 to the mod, same start (the Yerevan album open), same two
 
 The three Settings goals bundled with Jev, as a regression check: 11 actions (13 before), 25.1 s (24.5 s before, this run included a fresh helper start).
 
+## Any decision model (2026-12-01, late)
+
+Decision models (the 2026 category: typed questions in, probabilities out; Jev, Clef, Gemini Decision, OpenAI Luna Decisions, Liquid d1, Perplexity Decider…) share TypeSafe's System One format, so `ios_do` now takes any of them through one client: `jev`, `openrouter:<model id>` (OpenRouter's Decisions API, `POST https://openrouter.ai/api/alpha/decisions`; its public list showed 46 decision models), or `systemone:<model>` (a provider's own System One URL from the plugin options). OpenRouter's answers matched Jev's field for field (`answers.done.noul`, `answers.next.{choice, probabilities, confidence}`, `usage.input_tokens`).
+
+Settings, Dark Mode then Developer in one call, Settings restarted before each run, load ~10–35:
+
+| Model (via OpenRouter unless noted) | Actions | Time | Decisions | Notes |
+|---|---|---|---|---|
+| Jev (direct) | 5 (earlier run) | 9.2 s | 0.20–0.31 s | baseline |
+| Perplexity Decider flash v1.3 (free route) | 5 | **8.9 s** | 0.23–0.34 s | every pick p ≥ 0.58 |
+| Cloudflare Clef-flash | 5 | 17.7 s | 0.25–4.7 s | two slow calls (3.3 and 4.7 s, likely cold starts); confidences run lower, one step under 0.3 went to Opus |
+| Google Gemini Decision 1 | 5 | 12.0 s | 0.26–0.59 s | two HTTP 429 rate limits from OpenRouter; those steps went to Opus, the next went back to Gemini |
+
+A 1-step check on a tiny state: Jev 1.14 via OpenRouter answered in 0.27 s, the same shape as direct.
+
+- The 0.8 done and 0.3 confidence thresholds were tuned on Jev; Clef-flash's lower confidences show other models need their own (`done_threshold`, `min_confidence` plugin options).
+- A rate limit (429) is not treated as a dead server: only a failed request or 401/403/404 stops the loop asking that model for the rest of the goal.
+
 ## Not done yet
 
 - Orientation: input assumes portrait points.
