@@ -3,6 +3,18 @@
   "version": "0.1.0",
   "description": "Fast browser, iOS Simulator and Android emulator control for Claude Code.",
   "userConfig": {
+    "decision_model": {
+      "type": "string",
+      "title": "Decision model",
+      "description": "The model ios_do uses to pick each action when the call names none: a Claude model (opus, sonnet, haiku) or jev (TypeSafe).",
+      "default": "opus"
+    },
+    "fallback_model": {
+      "type": "string",
+      "title": "Fallback model",
+      "description": "Asked when the decision model is unsure (Jev's low confidence, a repeating screen, an unreadable reply). none turns it off.",
+      "default": "opus"
+    },
     "typesafe_api_key": {
       "type": "string",
       "title": "TypeSafe API key",

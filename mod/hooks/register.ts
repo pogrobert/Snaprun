@@ -347,26 +347,6 @@ const ms = (t: number) => `${Math.round(t)} ms`
 // (in quotes); anything Jev cannot express, a "none" pick or low confidence
 // hands that step to a Claude model.
 
-let typesafeKey: string | undefined
-
-async function jevKey($: EngineInterface, options: Record<string, unknown>): Promise<string | undefined> {
-  const configured = str(options.typesafe_api_key)
-  if (configured) return configured
-  if (!typesafeKey) {
-    // The environment, else a key file the person writes (chmod 600). Read
-    // fresh until found, so a key added mid-session works without a restart.
-    const env = (await run($, ['/usr/bin/printenv', 'TYPESAFE_API_KEY']))?.trim()
-    if (env) {
-      typesafeKey = env
-    } else {
-      const home = (await run($, ['/usr/bin/printenv', 'HOME']))?.trim()
-      const file = home ? await $.fs.read(`${home}/.config/snaprun/typesafe-key`).catch(() => undefined) : undefined
-      typesafeKey = typeof file === 'string' ? file.trim() : undefined
-    }
-  }
-  return typesafeKey || undefined
-}
-
 type Element = { ref: string; role: string; label?: string; value?: string; id?: string; y: number; w: number; h: number; flags: string }
 
 function parseElements(screen: string): Element[] {
@@ -555,6 +535,127 @@ async function decideWithJev(
   return { kind: 'act', action: picked.action, option: next.choice, confidence: next.confidence, probability, ms, tokens }
 }
 
+// --- Decision models -----------------------------------------------------------
+//
+// The goal loop asks one Decider per step. A model is named:
+//   opus | sonnet | haiku | a full Claude id   Claude, through the session's own account
+//   jev                                         TypeSafe's Jev (picks from code-built options)
+// Decision models that score options, as Jev does, plug in beside it. A
+// decider that is unsure answers "escalate", and the loop asks the fallback
+// model (plugin option fallback_model, default opus; "none" turns it off).
+
+type DecideContext = {
+  goal: string
+  success: string
+  steps: string[]
+  screen: string
+  canScroll: boolean
+}
+
+type Decision =
+  | { kind: 'act'; action: Action; note: string }
+  | { kind: 'done'; note: string }
+  | { kind: 'fail'; note: string }
+  | { kind: 'escalate'; note: string }
+
+type Decided = Decision & { ms: number; tokensIn: number; tokensOut: number }
+
+type Decider = { name: string } & ({ kind: 'claude'; model: string } | { kind: 'jev'; key: string })
+
+function decisionPrompt(ctx: DecideContext): string {
+  return (
+    `Goal: ${ctx.goal}\n` +
+    `Success when: ${ctx.success}\n` +
+    `Steps so far:\n${ctx.steps.length ? ctx.steps.join('\n') : '(none)'}\n\n` +
+    `Current screen:\n${ctx.screen}\n\nNext action (one JSON object):`
+  )
+}
+
+/** One completion from Claude, through the session's own account. */
+async function complete(
+  $: EngineInterface,
+  model: string,
+  prompt: string,
+): Promise<{ text: string; tokensIn: number; tokensOut: number } | { error: string }> {
+  const r = await $.model.complete({
+    model,
+    system: [{ text: DECIDER_RULES, cache: true }],
+    prompt,
+    maxTokens: 300,
+    effort: 'low',
+    timeoutMs: 30000,
+  })
+  if (!r.isAnswered) return { error: `${model} did not answer (${r.reason})` }
+  return {
+    text: r.text,
+    tokensIn: r.usage.input_tokens + r.usage.cache_read_input_tokens + r.usage.cache_creation_input_tokens,
+    tokensOut: r.usage.output_tokens,
+  }
+}
+
+/** One decision: Jev picks from options; Claude answers with a JSON action. */
+async function decide($: EngineInterface, d: Decider, ctx: DecideContext): Promise<Decided> {
+  if (d.kind === 'jev') {
+    const r = await decideWithJev($, d.key, ctx.goal, ctx.success, ctx.steps, ctx.screen, ctx.canScroll)
+    const base = { ms: r.ms, tokensIn: r.tokens, tokensOut: 0 }
+    if (r.kind === 'done') return { kind: 'done', note: `the success condition holds, p=${r.probability.toFixed(2)}`, ...base }
+    if (r.kind === 'act')
+      return { kind: 'act', action: r.action, note: `${r.option} (p=${r.probability.toFixed(2)}, conf ${r.confidence.toFixed(2)})`, ...base }
+    return { kind: 'escalate', note: r.why, ...base }
+  }
+  const t = Date.now()
+  let tokensIn = 0
+  let tokensOut = 0
+  let reply = ''
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const prompt =
+      attempt === 0 ? decisionPrompt(ctx) : `${decisionPrompt(ctx)}\n(Your last reply was not one JSON action: ${reply.slice(0, 120)})`
+    const r = await complete($, d.model, prompt)
+    if ('error' in r) return { kind: 'escalate', note: r.error, ms: Date.now() - t, tokensIn, tokensOut }
+    tokensIn += r.tokensIn
+    tokensOut += r.tokensOut
+    reply = r.text
+    const action = parseAction(r.text)
+    if (!action) continue
+    const base = { ms: Date.now() - t, tokensIn, tokensOut }
+    if (action.action === 'done') return { kind: 'done', note: str(action.evidence) ?? '', ...base }
+    if (action.action === 'fail') return { kind: 'fail', note: str(action.reason) ?? '', ...base }
+    return { kind: 'act', action, note: '', ...base }
+  }
+  return { kind: 'escalate', note: `no JSON action: ${reply.slice(0, 120)}`, ms: Date.now() - t, tokensIn, tokensOut }
+}
+
+/** A key from the environment, else ~/.config/snaprun/<name>-key (read fresh until found). */
+const keyCache = new Map<string, string>()
+async function readKey($: EngineInterface, name: string, envVar?: string): Promise<string | undefined> {
+  const cached = keyCache.get(name)
+  if (cached) return cached
+  let key = envVar ? (await run($, ['/usr/bin/printenv', envVar]))?.trim() : undefined
+  if (!key) {
+    const home = (await run($, ['/usr/bin/printenv', 'HOME']))?.trim()
+    const file = home ? await $.fs.read(`${home}/.config/snaprun/${name}-key`).catch(() => undefined) : undefined
+    key = typeof file === 'string' ? file.trim() : undefined
+  }
+  if (key) keyCache.set(name, key)
+  return key || undefined
+}
+
+/** Turns a model name into a Decider, or a reason it can't be used. */
+async function resolveDecider(
+  $: EngineInterface,
+  spec: string,
+  options: Record<string, unknown>,
+): Promise<Decider | string> {
+  if (spec === 'jev') {
+    const key = str(options.typesafe_api_key) || (await readKey($, 'typesafe', 'TYPESAFE_API_KEY'))
+    return key
+      ? { name: 'jev', kind: 'jev', key }
+      : 'No TypeSafe API key: set the plugin option typesafe_api_key, the TYPESAFE_API_KEY environment variable, or put the key in ~/.config/snaprun/typesafe-key.'
+  }
+  if (spec.includes(':')) return `Unknown decision model "${spec}": use a Claude model (opus, sonnet, haiku) or jev.`
+  return { name: spec, kind: 'claude', model: spec }
+}
+
 async function runGoal(
   $: EngineInterface,
   input: {
@@ -562,8 +663,8 @@ async function runGoal(
     success?: string
     maxSteps: number
     udid?: string
-    model: string
-    jevKey?: string
+    decider: Decider
+    fallback?: Decider
     /** The screen to start from (the last goal's final screen); else read now. */
     startScreen?: string
     /** Append the final screen to the text (the last goal of a list does). */
@@ -571,16 +672,18 @@ async function runGoal(
   },
 ): Promise<{ ok: boolean; text: string; screen: string; seconds: number }> {
   const started = Date.now()
-  const useJev = input.model === 'jev'
-  const claudeModel = useJev ? 'opus' : input.model
-  let jevMs = 0
-  let jevTokens = 0
   let escalations = 0
   const steps: string[] = [] // what the decider sees as history
   const log: string[] = [] // what Claude gets back
-  let tokensIn = 0
-  let tokensOut = 0
-  let modelMs = 0
+  const usage = new Map<string, { ms: number; calls: number; tokensIn: number; tokensOut: number }>()
+  const count = (d: Decider, r: Decided) => {
+    const u = usage.get(d.name) ?? { ms: 0, calls: 0, tokensIn: 0, tokensOut: 0 }
+    u.ms += r.ms
+    u.calls++
+    u.tokensIn += r.tokensIn
+    u.tokensOut += r.tokensOut
+    usage.set(d.name, u)
+  }
   let actMs = 0
 
   let screen = input.startScreen ?? ''
@@ -593,87 +696,66 @@ async function runGoal(
   let repeats = 0
   const seen = new Map<string, number>() // screens visited in this goal, by content
   let scrolledToEnd = false // the last action was a scroll that moved nothing
+  let primaryDown = false // the decision model's server failed outright
   let outcome: { ok: boolean; line: string } | undefined
 
   for (let step = 1; step <= input.maxSteps && !outcome; step++) {
     $.ui.status(`Snaprun: step ${step}/${input.maxSteps}: ${input.goal.slice(0, 50)}`)
-    const prompt =
-      `Goal: ${input.goal}\n` +
-      `Success when: ${input.success ?? 'the goal is plainly done on screen'}\n` +
-      `Steps so far:\n${steps.length ? steps.join('\n') : '(none)'}\n\n` +
-      `Current screen:\n${screen}\n\nNext action (one JSON object):`
-    let action: Action | undefined
-    let reply = ''
+    const ctx: DecideContext = {
+      goal: input.goal,
+      success: input.success ?? 'the goal is plainly done on screen',
+      steps,
+      screen,
+      canScroll: !scrolledToEnd,
+    }
     // The screen without refs, so the same screen reads the same.
     const fingerprint = screen.split('\n').slice(1).map(l => l.replace(/^e\d+ /, '')).join('\n')
     seen.set(fingerprint, (seen.get(fingerprint) ?? 0) + 1)
-    const cycling = (seen.get(fingerprint) ?? 0) >= 3
-    if (useJev && input.jevKey && cycling) {
-      escalations++
-      log.push(`${step}. this screen was seen twice before in this goal; asking ${claudeModel}`)
-    } else if (useJev && input.jevKey) {
-      const d = await decideWithJev(
-        $,
-        input.jevKey,
-        input.goal,
-        input.success ?? 'the goal is plainly done on screen',
-        steps,
-        screen,
-        !scrolledToEnd,
-      )
-      jevMs += d.ms
-      jevTokens += d.tokens
-      if (d.kind === 'done') {
-        log.push(`${step}. jev ${ms(d.ms)} → done (p=${d.probability.toFixed(2)})`)
-        outcome = { ok: true, line: `Done in ${step - 1} actions (Jev: the success condition holds, p=${d.probability.toFixed(2)}).` }
-        break
-      }
-      if (d.kind === 'act') {
-        action = d.action
-        log.push(`${step}. jev ${ms(d.ms)} ${d.option} (p=${d.probability.toFixed(2)}, conf ${d.confidence.toFixed(2)})`)
-      } else {
-        escalations++
-        log.push(`${step}. jev ${ms(d.ms)} → ${d.why}; asking ${claudeModel}`)
-      }
-    }
-    for (let attempt = 0; attempt < 2 && !action; attempt++) {
-      const t = Date.now()
-      const r = await $.model.complete({
-        model: claudeModel,
-        system: [{ text: DECIDER_RULES, cache: true }],
-        prompt: attempt === 0 ? prompt : `${prompt}\n(Your last reply was not one JSON action: ${reply.slice(0, 120)})`,
-        maxTokens: 300,
-        effort: 'low',
-        timeoutMs: 30000,
-      })
-      modelMs += Date.now() - t
-      if (!r.isAnswered) {
-        outcome = { ok: false, line: `the decision model did not answer (${r.reason})` }
-        break
-      }
-      tokensIn += r.usage.input_tokens + r.usage.cache_read_input_tokens + r.usage.cache_creation_input_tokens
-      tokensOut += r.usage.output_tokens
-      reply = r.text
-      action = parseAction(r.text)
-      if (useJev && log.length && log[log.length - 1]!.startsWith(`${step}. `)) log[log.length - 1] += `, ${claudeModel} ${ms(Date.now() - t)}`
-      else log.push(`${step}. model ${ms(Date.now() - t)}`)
-    }
-    if (outcome) break
-    if (!action) {
-      outcome = { ok: false, line: `the decision model gave no action: ${reply.slice(0, 200)}` }
-      break
-    }
+    const cycling = (seen.get(fingerprint) ?? 0) >= 3 && input.fallback !== undefined
 
-    if (action.action === 'done') {
-      log[log.length - 1] += ` → done: ${str(action.evidence) ?? ''}`
-      outcome = { ok: true, line: `Done in ${step - 1} actions. Evidence: ${str(action.evidence) ?? '(none given)'}` }
+    let decided: Decided
+    let line = `${step}.`
+    if (primaryDown && input.fallback) {
+      decided = { kind: 'escalate', note: '', ms: 0, tokensIn: 0, tokensOut: 0 }
+    } else if (cycling) {
+      decided = { kind: 'escalate', note: 'this screen was seen twice before in this goal', ms: 0, tokensIn: 0, tokensOut: 0 }
+      line += ` ${decided.note}`
+    } else {
+      decided = await decide($, input.decider, ctx)
+      count(input.decider, decided)
+      line += ` ${input.decider.name} ${ms(decided.ms)}${decided.note && decided.kind === 'act' ? ` ${decided.note}` : ''}`
+      if (decided.kind === 'escalate') {
+        line += ` → ${decided.note}`
+        // A server that cannot be reached, or refuses the key or the model,
+        // will not answer the next step either: use the fallback from here on.
+        if (/request failed|HTTP (401|403|404)/.test(decided.note)) {
+          primaryDown = true
+          line += ` (not asked again in this goal)`
+        }
+      }
+    }
+    if (decided.kind === 'escalate' && input.fallback) {
+      escalations++
+      decided = await decide($, input.fallback, ctx)
+      count(input.fallback, decided)
+      line += `${primaryDown && line === `${step}.` ? '' : ';'} ${line === `${step}.` ? '' : 'asking '}${input.fallback.name}, ${ms(decided.ms)}`
+    }
+    log.push(line)
+    if (decided.kind === 'done') {
+      log[log.length - 1] += ` → done${decided.note ? `: ${decided.note}` : ''}`
+      outcome = { ok: true, line: `Done in ${step - 1} actions.${decided.note ? ` Evidence: ${decided.note}` : ''}` }
       break
     }
-    if (action.action === 'fail') {
-      log[log.length - 1] += ` → fail: ${str(action.reason) ?? ''}`
-      outcome = { ok: false, line: `The decision model gave up: ${str(action.reason) ?? '(no reason)'}` }
+    if (decided.kind === 'fail') {
+      log[log.length - 1] += ` → fail: ${decided.note}`
+      outcome = { ok: false, line: `The decision model gave up: ${decided.note || '(no reason)'}` }
       break
     }
+    if (decided.kind === 'escalate') {
+      outcome = { ok: false, line: `No decision: ${decided.note}` }
+      break
+    }
+    const action = decided.action
 
     const t = Date.now()
     let note: string
@@ -722,13 +804,13 @@ async function runGoal(
 
   const total = Date.now() - started
   const head = outcome ?? { ok: false, line: `Stopped after ${input.maxSteps} steps without reaching the goal.` }
+  const models = [...usage.entries()]
+    .map(([name, u]) => `${name}: ${u.calls} calls, ${(u.ms / 1000).toFixed(1)} s, ${u.tokensIn} tokens in, ${u.tokensOut} out`)
+    .join('; ')
   const text =
     `${head.line}\n` +
-    `${steps.length} actions in ${(total / 1000).toFixed(1)} s (` +
-    (useJev ? `jev ${(jevMs / 1000).toFixed(1)} s, ` : '') +
-    `${claudeModel} ${(modelMs / 1000).toFixed(1)} s, act+settle ${(actMs / 1000).toFixed(1)} s); ` +
-    (useJev ? `jev: ${jevTokens} tokens in, ${escalations} steps handed to ${claudeModel}; ` : '') +
-    `${claudeModel}: ${tokensIn} tokens in, ${tokensOut} out.\n` +
+    `${steps.length} actions in ${(total / 1000).toFixed(1)} s (act+settle ${(actMs / 1000).toFixed(1)} s). ` +
+    `${models}${escalations ? `; ${escalations} steps handed to ${input.fallback?.name}` : ''}.\n` +
     `Steps:\n${log.join('\n')}\n` +
     (input.withScreen === false ? '' : `\nFinal screen:\n${screen}\n`)
   return { ok: head.ok, text, screen, seconds: total / 1000 }
@@ -786,7 +868,7 @@ export const register: Register = (on, options) => {
     await $.tool.register({
       name: 'ios_do',
       description:
-        'Reaches a goal on the iOS Simulator by itself: a decision model (Opus by default) reads the screen, ' +
+        'Reaches a goal on the iOS Simulator by itself: a decision model (Opus by default; see model) reads the screen, ' +
         'picks one action at a time (tap, type, scroll, swipe, keys, buttons, launch, open_url) and Snaprun performs ' +
         'it and waits for the screen to settle, until the model sees the success condition, gives up, or max_steps ' +
         'runs out. One call replaces a tool call per tap; give it the whole task, and several tasks at once with ' +
@@ -817,9 +899,10 @@ export const register: Register = (on, options) => {
           model: {
             type: 'string',
             description:
-              'The decision model: a Claude alias or id (default opus; in tests it decided fastest), or "jev" for ' +
-              "TypeSafe's Jev, which picks from the screen's actions (needs a TypeSafe key; sends screens to TypeSafe; " +
-              'steps it cannot pick go to Opus). Text to type must be quoted in the goal for Jev.',
+              'The decision model; default from the plugin option decision_model (opus). A Claude model (opus, sonnet, ' +
+              'haiku), or "jev" for TypeSafe\'s Jev, which picks from the screen\'s actions (fastest in tests; needs a ' +
+              'TypeSafe key; sends screens to TypeSafe; quote text to type in the goal). Steps it is unsure of go to the ' +
+              'fallback model (default opus).',
           },
           ...udidProperty,
         },
@@ -916,17 +999,19 @@ export const register: Register = (on, options) => {
     if (single) goals.unshift({ goal: single, success: str(input.success) })
     if (goals.length === 0) return { deny: 'Give a goal, or goals.' }
     try {
-      const model = str(input.model) ?? 'opus'
-      const key = model === 'jev' ? await jevKey($, options) : undefined
-      if (model === 'jev' && !key) {
-        return {
-          deny:
-            'No TypeSafe API key: set the plugin option typesafe_api_key, the TYPESAFE_API_KEY environment variable, or put the key in ~/.config/snaprun/typesafe-key, then try again.',
-        }
+      const model = str(input.model) || str(options.decision_model) || 'opus'
+      const decider = await resolveDecider($, model, options)
+      if (typeof decider === 'string') return { deny: decider }
+      const fallbackName = str(options.fallback_model) || 'opus'
+      let fallback: Decider | undefined
+      if (fallbackName !== 'none' && fallbackName !== model) {
+        const f = await resolveDecider($, fallbackName, options)
+        if (typeof f === 'string') return { deny: `fallback_model: ${f}` }
+        fallback = f
       }
       const maxSteps = Math.min(Math.max(Number(input.max_steps) || 12, 1), 40)
       if (goals.length === 1) {
-        const { ok, text } = await runGoal($, { jevKey: key, ...goals[0]!, maxSteps, udid: str(input.udid), model })
+        const { ok, text } = await runGoal($, { decider, fallback, ...goals[0]!, maxSteps, udid: str(input.udid) })
         // A goal not reached is still a useful answer (the steps and the
         // screen), so it is a result, not an error.
         return { result: ok ? text : `NOT DONE. ${text}` }
@@ -938,11 +1023,11 @@ export const register: Register = (on, options) => {
       for (const [i, g] of goals.entries()) {
         const last = i === goals.length - 1
         const r = await runGoal($, {
-          jevKey: key,
+          decider,
+          fallback,
           ...g,
           maxSteps,
           udid: str(input.udid),
-          model,
           startScreen: screen,
           withScreen: false,
         })
