@@ -1,5 +1,14 @@
 {
   "name": "snaprun",
   "version": "0.1.0",
-  "description": "Fast browser, iOS Simulator and Android emulator control for Claude Code."
+  "description": "Fast browser, iOS Simulator and Android emulator control for Claude Code.",
+  "userConfig": {
+    "typesafe_api_key": {
+      "type": "string",
+      "title": "TypeSafe API key",
+      "description": "For ios_do with model \"jev\": TypeSafe's Jev picks each action. Screen listings are sent to TypeSafe. Leave empty to use the TYPESAFE_API_KEY environment variable or the file ~/.config/snaprun/typesafe-key.",
+      "sensitive": true,
+      "default": ""
+    }
+  }
 }

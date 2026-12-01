@@ -78,7 +78,7 @@ extension Driver {
     while steps < maxSteps {
       let seed = sim.screenSeed()
       let before = screen.signature
-      try sim.swipe(from: from, to: to, duration: 0.3, hold: 0.12)
+      try sim.swipe(from: from, to: to, duration: 0.2, hold: 0.1)
       steps += 1
       if !settle && until == nil {
         return "Scrolled \(direction) once (\(fmt(nowMs() - t0)) ms)\n"

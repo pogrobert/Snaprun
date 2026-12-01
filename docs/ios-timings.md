@@ -160,6 +160,69 @@ The blink rule ended four of these waits ("tree unchanged: a blink, not a change
 - A step's time is now roughly half the decision and half act+settle (1–3.6 s). The final `done` decision is a whole model call of its own.
 - Long screens cost tokens: the Developer page lists 60 elements, 44 of them off screen.
 
+## Jev (TypeSafe) as the decision model (2026-12-01, night)
+
+`ios_do(model: "jev")` sends one request per step to `POST https://api.typesafe.ai/v1/systemone` (model `jev-latest`, then Jev 1.14) with two questions answered in parallel over the same state (goal, success, steps so far, screen lines):
+
+- `done`, a Noul: does the current screen show the success condition? At p ≥ 0.8 the loop stops before acting, so there is no separate done call.
+- `next`, a Choice over actions built in code from the listing: tap each on-screen element, "scroll to it and tap it" for each labeled off-screen element (one step instead of two), type each quoted string from the goal into each text field, scroll down, Home, wait, and none. A "none" pick, confidence under 0.3 or a failed request hands that step to Opus.
+
+Same three goals, same simulator, Settings restarted before each run, back to back at load average ~3:
+
+| Goal | Jev | Opus 5.5 |
+|---|---|---|
+| Find the iOS version | **5.2 s**; decisions 0.31 / 0.26 / 0.22 s | 6.1 s; 0.95 / 0.86 / 0.83 s |
+| Turn on Dark Mode | **3.7 s**; 0.28 / 0.22 / 0.34 s | 5.4 s; 0.78 / 0.95 / 1.04 s |
+| Open Developer | **5.3 s**; 0.28 / 0.19 / 0.19 s | 7.8 s; 0.81 / 0.72 / 1.64 s |
+
+- Same steps for both on every goal, all reached, no step handed to Opus. Jev's picks came at p 0.99–1.00, except "scroll down" on the Settings root (p 0.53, confidence 0.50): Developer is not in the listing until the list scrolls, because Settings exposes only visible rows.
+- Decisions ~0.25 s against ~0.9 s: about 3.5x faster per decision, 26% less time per goal (14.2 s against 19.3 s in all). Acting and settling is now 75–85% of a Jev run.
+- Jev bills input tokens only ($0.042 per million): ~1,200 per step here.
+- Untried: typing, alerts, ambiguous screens, long goals. The 0.8 and 0.3 thresholds are first guesses.
+- The key comes from the plugin option `typesafe_api_key`, `TYPESAFE_API_KEY`, or `~/.config/snaprun/typesafe-key` (mode 600). Screen listings go to TypeSafe, so Jev is opt-in.
+
+## Against Claude Code without Snaprun (2026-12-01, night)
+
+The baseline is Claude Code's built-in simulator tool, as Claude uses it without Snaprun: a screenshot, read by the main model (Opus 5.5 in this long session), then a tap at coordinates, one main-model turn per action (a tap and the next screenshot paired in one turn, its best case). Both sides timed the same way, from a timestamp before the goal to one after Claude has the confirmed result, so every main-model turn counts. Same goals, same simulator and resets, load ~2.
+
+| Goal | Built-in screenshots and taps | `ios_do`, Jev | `ios_do` inside the tool only |
+|---|---|---|---|
+| Find the iOS version | 15.3 s, 4 turns | **10.5 s**, 1 call | 4.5 s |
+| Turn on Dark Mode | 14.6 s, 4 turns | **9.7 s** | 3.8 s |
+| Open Developer | 16.3 s, 5 turns | **9.8 s** | 5.3 s |
+| All three | 46.2 s | **30.0 s (1.5x)** | 13.6 s |
+
+What this shows:
+
+- A main-model turn here took ~3.5 s per action including the built-in tool's own settle wait (it reports "1.1–1.8 s after the tap the screen had not changed for 0.3 s"). That is faster than the 3–20 s per step the research suggested, so on short goals the fixed cost of calling `ios_do` and reading its result (~5–6 s, two main-model turns) eats much of the gain.
+- Per action, `ios_do` with Jev costs ~2.3 s against ~3.5 s, so the advantage grows with goal length but stays near 1.5x unless act+settle gets faster: it is now ~85% of an `ios_do` step, and our settle (1.3–2.8 s per action) is slower than the built-in tool's.
+- Context: the baseline puts a full screenshot into the main conversation per action; `ios_do` returns one compact text result per goal.
+- This session's context is long, which makes every main-model turn slower; a fresh session would speed up both columns' outer turns, the baseline more.
+
+## Faster settle (2026-12-01, night)
+
+A benchmark of 10 actions × 3 reps through the helper (push General, push About, pop ×2, push Appearance, toggle Dark, toggle Light, pop, scroll until Developer, push Developer), load ~2, act+settle per action:
+
+| Action | Before | After |
+|---|---|---|
+| Push General / About / Appearance | 1701 / 1816 / 1644 ms | 1360 / 1457 / 1460 ms |
+| Pop | 1404 | 1105 |
+| Toggle Dark / Light | 1119 / 1220 | 1034 / 855 |
+| Scroll until Developer | 1759 | 1454 |
+| Push Developer | 2629 | 1741 |
+| All 30 actions, median | 1601 | **1279 (−20%)** |
+
+Every step still found the element it needed next, so no screen came back early. Changes:
+
+- No recheck round after a full animation (12+ frames) once the tree agrees with itself. The recheck now runs only when the first round saw few or no frames, the case of a late-starting pop. Before, Settings' single late frame ~280 ms after each push cost a second round: 300–450 ms a step.
+- Quiet window after an animation 100 ms, not 150; the two tree reads back to back, not 30 ms apart.
+- After a tap that drew few or no frames, the tree is compared with the one before the tap after 150 ms of quiet; once it has changed, there is no point waiting out 500 ms. (On a push the tree changes before the animation starts, so this fires first and the recheck then catches the animation.)
+- Scroll steps drag for 0.2 s and hold 0.1 s, not 0.3 s and 0.12 s.
+
+What is left is mostly the app: Settings' animations end 0.6–1.2 s after the tap.
+
+End to end, the three goals with Jev took 12.0 / 10.5 / 9.9 s (32.4 s) against 10.5 / 9.7 / 9.8 s (30.0 s) before: inside the tool 12.2 s against 13.6 s, but the two outer main-model turns around each call (~6–8 s per goal) vary by more than that and are now ~60% of the total. For short goals the remaining lever is fewer outer turns per unit of work: bigger goals per `ios_do` call, not a faster inner loop.
+
 ## Not done yet
 
 - Orientation: input assumes portrait points.

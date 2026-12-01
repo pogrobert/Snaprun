@@ -338,11 +338,164 @@ function brief(a: Action): string {
 
 const ms = (t: number) => `${Math.round(t)} ms`
 
+// --- Jev (TypeSafe) as the decision model -------------------------------------
+//
+// Jev picks from options instead of writing text, so code turns the screen
+// into a list of concrete actions and Jev chooses one, with probabilities. A
+// yes/no question in the same request asks whether the goal is already met,
+// which saves the separate "done" call. Text to type must come from the goal
+// (in quotes); anything Jev cannot express, a "none" pick or low confidence
+// hands that step to a Claude model.
+
+let typesafeKey: string | undefined
+
+async function jevKey($: EngineInterface, options: Record<string, unknown>): Promise<string | undefined> {
+  const configured = str(options.typesafe_api_key)
+  if (configured) return configured
+  if (!typesafeKey) {
+    // The environment, else a key file the person writes (chmod 600). Read
+    // fresh until found, so a key added mid-session works without a restart.
+    const env = (await run($, ['/usr/bin/printenv', 'TYPESAFE_API_KEY']))?.trim()
+    if (env) {
+      typesafeKey = env
+    } else {
+      const home = (await run($, ['/usr/bin/printenv', 'HOME']))?.trim()
+      const file = home ? await $.fs.read(`${home}/.config/snaprun/typesafe-key`).catch(() => undefined) : undefined
+      typesafeKey = typeof file === 'string' ? file.trim() : undefined
+    }
+  }
+  return typesafeKey || undefined
+}
+
+type Element = { ref: string; role: string; label?: string; value?: string; id?: string; y: number; flags: string }
+
+function parseElements(screen: string): Element[] {
+  const out: Element[] = []
+  for (const line of screen.split('\n').slice(1)) {
+    const m = /^(e\d+) (\S+)(?: "([^"]*)")?(?: = "([^"]*)")?(?: #(\S+))? @(-?\d+),(-?\d+) \d+x\d+(.*)$/.exec(line)
+    if (!m) continue
+    out.push({ ref: m[1]!, role: m[2]!, label: m[3], value: m[4], id: m[5], y: Number(m[7]), flags: (m[8] ?? '').trim() })
+  }
+  return out
+}
+
+const TAPPABLE = new Set(['button', 'cell', 'link', 'switch', 'checkbox', 'tab', 'radio', 'popup', 'menu', 'stepper', 'key'])
+const TEXT_ROLES = new Set(['field', 'search', 'secure', 'textarea'])
+
+/** The actions Jev can choose between on this screen, keyed by option name. */
+function jevOptions(screen: string, goal: string): Map<string, { description: string; action: Action }> {
+  const options = new Map<string, { description: string; action: Action }>()
+  const quoted = [...goal.matchAll(/["“']([^"”']{1,80})["”']/g)].map(m => m[1]!)
+  for (const e of parseElements(screen)) {
+    if (e.flags.includes('disabled')) continue
+    const what = `${e.role}${e.label ? ` "${e.label}"` : ''}${e.value ? ` (value "${e.value}")` : ''}${e.flags.includes('selected') ? ' (selected)' : ''}`
+    const offscreen = e.flags.includes('offscreen')
+    if (TEXT_ROLES.has(e.role)) {
+      quoted.forEach((text, i) =>
+        options.set(`type_${e.ref}_${i}`, {
+          description: `Type "${text}" into the ${what}`,
+          action: { action: 'type', ref: e.ref, text, clear: true },
+        }),
+      )
+      continue
+    }
+    if (!TAPPABLE.has(e.role) && !(e.label && e.id)) continue
+    if (offscreen) {
+      if (!e.label) continue
+      options.set(`scrolltap_${e.ref}`, {
+        description: `Scroll ${e.y > 0 ? 'down' : 'up'} to the ${what}, now off screen, and tap it`,
+        action: { action: 'scroll_tap', ref: e.ref, direction: e.y > 0 ? 'down' : 'up', until: e.label },
+      })
+    } else {
+      options.set(`tap_${e.ref}`, { description: `Tap the ${what}`, action: { action: 'tap', ref: e.ref } })
+    }
+  }
+  options.set('scroll_down', { description: 'Scroll down to see more of the screen', action: { action: 'scroll', direction: 'down' } })
+  options.set('home', { description: 'Press the Home button to leave the app', action: { action: 'button', name: 'home' } })
+  options.set('wait', { description: 'Wait: the screen is still loading', action: { action: 'wait', ms: 1000 } })
+  options.set('none', { description: 'None of these actions makes progress toward the goal', action: { action: 'none' } })
+  return options
+}
+
+type JevDecision =
+  | { kind: 'done'; probability: number; ms: number; tokens: number }
+  | { kind: 'act'; action: Action; option: string; confidence: number; probability: number; ms: number; tokens: number }
+  | { kind: 'escalate'; why: string; ms: number; tokens: number }
+
+const JEV_DONE_AT = 0.8
+const JEV_MIN_CONFIDENCE = 0.3
+
+async function decideWithJev(
+  $: EngineInterface,
+  key: string,
+  goal: string,
+  success: string,
+  steps: string[],
+  screen: string,
+): Promise<JevDecision> {
+  const options = jevOptions(screen, goal)
+  const criteria: Record<string, string> = {}
+  for (const [name, o] of options) criteria[name] = o.description
+  const body = {
+    model: 'jev-latest',
+    state: { goal, success, steps_so_far: steps.length ? steps : ['(none)'], screen: screen.split('\n') },
+    questions: {
+      done: {
+        type: 'noul',
+        instructions:
+          'Does the current `screen` already show that `success` holds? Answer yes only if the screen itself shows it.',
+      },
+      next: {
+        type: 'choice',
+        instructions:
+          'Which one action, taken now on the current `screen`, best moves toward `goal`? `steps_so_far` lists what was already done; do not repeat an action that left the screen unchanged.',
+        criteria,
+      },
+    },
+  }
+  const t = Date.now()
+  let response
+  try {
+    response = await $.http.fetch('https://api.typesafe.ai/v1/systemone', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+  } catch (error) {
+    return { kind: 'escalate', why: `Jev request failed: ${String(error)}`, ms: Date.now() - t, tokens: 0 }
+  }
+  const ms = Date.now() - t
+  if (!response.ok) return { kind: 'escalate', why: `Jev HTTP ${response.status}: ${response.text.slice(0, 120)}`, ms, tokens: 0 }
+  const data = JSON.parse(response.text) as {
+    answers: {
+      done?: { noul: number }
+      next?: { choice: string; confidence: number; probabilities: Record<string, number> }
+    }
+    usage?: { input_tokens: number }
+  }
+  const tokens = data.usage?.input_tokens ?? 0
+  const done = data.answers.done?.noul ?? 0
+  if (done >= JEV_DONE_AT) return { kind: 'done', probability: done, ms, tokens }
+  const next = data.answers.next
+  if (!next) return { kind: 'escalate', why: 'Jev gave no choice', ms, tokens }
+  const picked = options.get(next.choice)
+  const probability = next.probabilities[next.choice] ?? 0
+  if (!picked || next.choice === 'none') return { kind: 'escalate', why: 'Jev found no fitting action', ms, tokens }
+  if (next.confidence < JEV_MIN_CONFIDENCE)
+    return { kind: 'escalate', why: `Jev unsure (${next.choice}, confidence ${next.confidence.toFixed(2)})`, ms, tokens }
+  return { kind: 'act', action: picked.action, option: next.choice, confidence: next.confidence, probability, ms, tokens }
+}
+
 async function runGoal(
   $: EngineInterface,
-  input: { goal: string; success?: string; maxSteps: number; udid?: string; model: string },
+  input: { goal: string; success?: string; maxSteps: number; udid?: string; model: string; jevKey?: string },
 ): Promise<{ ok: boolean; text: string }> {
   const started = Date.now()
+  const useJev = input.model === 'jev'
+  const claudeModel = useJev ? 'opus' : input.model
+  let jevMs = 0
+  let jevTokens = 0
+  let escalations = 0
   const steps: string[] = [] // what the decider sees as history
   const log: string[] = [] // what Claude gets back
   let tokensIn = 0
@@ -366,10 +519,27 @@ async function runGoal(
       `Current screen:\n${screen}\n\nNext action (one JSON object):`
     let action: Action | undefined
     let reply = ''
+    if (useJev && input.jevKey) {
+      const d = await decideWithJev($, input.jevKey, input.goal, input.success ?? 'the goal is plainly done on screen', steps, screen)
+      jevMs += d.ms
+      jevTokens += d.tokens
+      if (d.kind === 'done') {
+        log.push(`${step}. jev ${ms(d.ms)} → done (p=${d.probability.toFixed(2)})`)
+        outcome = { ok: true, line: `Done in ${step - 1} actions (Jev: the success condition holds, p=${d.probability.toFixed(2)}).` }
+        break
+      }
+      if (d.kind === 'act') {
+        action = d.action
+        log.push(`${step}. jev ${ms(d.ms)} ${d.option} (p=${d.probability.toFixed(2)}, conf ${d.confidence.toFixed(2)})`)
+      } else {
+        escalations++
+        log.push(`${step}. jev ${ms(d.ms)} → ${d.why}; asking ${claudeModel}`)
+      }
+    }
     for (let attempt = 0; attempt < 2 && !action; attempt++) {
       const t = Date.now()
       const r = await $.model.complete({
-        model: input.model,
+        model: claudeModel,
         system: [{ text: DECIDER_RULES, cache: true }],
         prompt: attempt === 0 ? prompt : `${prompt}\n(Your last reply was not one JSON action: ${reply.slice(0, 120)})`,
         maxTokens: 300,
@@ -385,7 +555,8 @@ async function runGoal(
       tokensOut += r.usage.output_tokens
       reply = r.text
       action = parseAction(r.text)
-      log.push(`${step}. model ${ms(Date.now() - t)}`)
+      if (useJev && log.length && log[log.length - 1]!.startsWith(`${step}. jev`)) log[log.length - 1] += `, ${claudeModel} ${ms(Date.now() - t)}`
+      else log.push(`${step}. model ${ms(Date.now() - t)}`)
     }
     if (outcome) break
     if (!action) {
@@ -413,6 +584,18 @@ async function runGoal(
       const r = await callHelper($, 'GET', '/snapshot', { udid: input.udid })
       note = `waited ${wait} ms`
       if (r.ok) screen = splitScreen(r.text).screen
+    } else if (action.action === 'scroll_tap') {
+      // Scroll the element into view, then tap it: refs survive the scroll.
+      const ref = str(action.ref) ?? ''
+      const scrolled = await callHelper($, 'POST', '/scroll', {
+        direction: str(action.direction) ?? 'down',
+        until: str(action.until),
+        udid: input.udid,
+      })
+      const r = scrolled.ok ? await callHelper($, 'POST', '/tap', { ref, udid: input.udid }) : scrolled
+      const parts = splitScreen(r.text)
+      if (r.ok && parts.screen) screen = parts.screen
+      note = r.ok ? `scrolled to ${ref} and tapped it` : `error: ${parts.note.split('\n')[0] ?? r.text.slice(0, 160)}`
     } else {
       const route = actionRoute(action)
       if (typeof route === 'string') {
@@ -440,13 +623,16 @@ async function runGoal(
   const head = outcome ?? { ok: false, line: `Stopped after ${input.maxSteps} steps without reaching the goal.` }
   const text =
     `${head.line}\n` +
-    `${steps.length} actions in ${(total / 1000).toFixed(1)} s (model ${(modelMs / 1000).toFixed(1)} s, ` +
-    `act+settle ${(actMs / 1000).toFixed(1)} s); ${input.model}: ${tokensIn} tokens in, ${tokensOut} out.\n` +
+    `${steps.length} actions in ${(total / 1000).toFixed(1)} s (` +
+    (useJev ? `jev ${(jevMs / 1000).toFixed(1)} s, ` : '') +
+    `${claudeModel} ${(modelMs / 1000).toFixed(1)} s, act+settle ${(actMs / 1000).toFixed(1)} s); ` +
+    (useJev ? `jev: ${jevTokens} tokens in, ${escalations} steps handed to ${claudeModel}; ` : '') +
+    `${claudeModel}: ${tokensIn} tokens in, ${tokensOut} out.\n` +
     `Steps:\n${log.join('\n')}\n\nFinal screen:\n${screen}\n`
   return { ok: head.ok, text }
 }
 
-export const register: Register = on => {
+export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     await $.tool.register({
       name: DEVICES,
@@ -507,7 +693,13 @@ export const register: Register = on => {
             description: 'What the screen shows when it is done: "the Dark appearance is selected".',
           },
           max_steps: { type: 'number', description: 'Most actions to take (default 12, at most 40).' },
-          model: { type: 'string', description: 'The decision model: an alias or id (default opus; in tests it decided fastest).' },
+          model: {
+            type: 'string',
+            description:
+              'The decision model: a Claude alias or id (default opus; in tests it decided fastest), or "jev" for ' +
+              "TypeSafe's Jev, which picks from the screen's actions (needs a TypeSafe key; sends screens to TypeSafe; " +
+              'steps it cannot pick go to Opus). Text to type must be quoted in the goal for Jev.',
+          },
           ...udidProperty,
         },
         required: ['goal'],
@@ -573,12 +765,21 @@ export const register: Register = on => {
     const goal = str(input.goal)
     if (!goal) return { deny: 'Give a goal.' }
     try {
+      const model = str(input.model) ?? 'opus'
+      const key = model === 'jev' ? await jevKey($, options) : undefined
+      if (model === 'jev' && !key) {
+        return {
+          deny:
+            'No TypeSafe API key: set the plugin option typesafe_api_key, the TYPESAFE_API_KEY environment variable, or put the key in ~/.config/snaprun/typesafe-key, then try again.',
+        }
+      }
       const { ok, text } = await runGoal($, {
+        jevKey: key,
         goal,
         success: str(input.success),
         maxSteps: Math.min(Math.max(Number(input.max_steps) || 12, 1), 40),
         udid: str(input.udid),
-        model: str(input.model) ?? 'opus',
+        model,
       })
       // A goal not reached is still a useful answer (the steps and the screen),
       // so it is a result, not an error.

@@ -133,7 +133,7 @@ final class Driver {
     var out = "Tapped \(target) at \(Int(tapAt.x.rounded())),\(Int(tapAt.y.rounded())) (find \(Int(findMs.rounded())) ms, tap \(fmt(tapMs)) ms via \(sim.inputTransport ?? "?")"
 
     guard settle else { return out + ")\n" }
-    var s = try waitForSettle(sim, seedBefore: seedBefore)
+    var s = try waitForSettle(sim, seedBefore: seedBefore, before: before.signature)
     out += ", settle \(Int(s.ms.rounded())) ms: \(s.how))\n"
     if s.drewNothing && s.screen.signature == before.signature && !press {
       // The touch changed nothing. Another simulator client can hold the
@@ -173,7 +173,7 @@ final class Driver {
   /// during a navigation transition is dropped by UIKit, so returning early
   /// loses the next tap. Seen live: Back settled at "no frame in 500 ms", the
   /// pop then ran during the tree reads, and the next tap did nothing.
-  func waitForSettle(_ sim: SBSimulator, seedBefore: UInt32) throws -> Settled {
+  func waitForSettle(_ sim: SBSimulator, seedBefore: UInt32, before: String? = nil) throws -> Settled {
     let start = nowMs()
     var notes: [String] = []
     var seed = seedBefore
@@ -184,7 +184,8 @@ final class Driver {
       rounds += 1
       var roundFrames = 0
       if seed != 0 {
-        let (note, frames) = waitForPixels(sim, from: &seed, start: start, firstRound: rounds == 1, animated: animated)
+        let (note, frames) = try waitForPixels(
+          sim, from: &seed, start: start, firstRound: rounds == 1, animated: animated, before: rounds == 1 ? before : nil)
         notes.append(note)
         roundFrames = frames
         if frames >= 12 { animated = true }
@@ -195,7 +196,6 @@ final class Driver {
       var (_, screen) = try snapshot(sim.udid)
       var reads = 1
       while reads < 5 {
-        usleep(30_000)
         let (_, again) = try snapshot(sim.udid)
         reads += 1
         let same = again.signature == screen.signature
@@ -211,6 +211,13 @@ final class Driver {
         return Settled(screen: screen, ms: nowMs() - start, how: notes.joined(separator: "; then "))
       }
       previous = screen.signature
+      // A whole animation played and the tree agrees with itself: done. The
+      // recheck below is for a screen that had not started moving yet (a pop
+      // that starts late); after a full animation it only waited out the one
+      // late frame Settings draws ~280 ms after each push (300–450 ms a step).
+      if rounds == 1 && roundFrames >= 12 {
+        return Settled(screen: screen, ms: nowMs() - start, how: notes.joined(separator: "; then "))
+      }
       // Did the screen draw while we read the tree? Then it is still moving.
       let now = seed == 0 ? 0 : sim.screenSeed()
       if now == seed || nowMs() - start >= 5000 || rounds >= 4 {
@@ -224,12 +231,18 @@ final class Driver {
   /// (see waitForSettle). Updates `seed` to the last one seen. Once an earlier
   /// round saw a whole animation, a late frame or two (Settings draws one
   /// ~230 ms after each push) only needs the short quiet window.
+  ///
+  /// With `before` (the tree before the input), a short or absent burst is
+  /// checked against the tree after 150 ms of quiet: once the tree has already
+  /// changed (a toggle, a field gaining focus), waiting out the 500 ms for a
+  /// late-starting animation buys nothing.
   private func waitForPixels(
-    _ sim: SBSimulator, from seed: inout UInt32, start: Double, firstRound: Bool, animated: Bool
-  ) -> (String, Int) {
+    _ sim: SBSimulator, from seed: inout UInt32, start: Double, firstRound: Bool, animated: Bool, before: String?
+  ) throws -> (String, Int) {
     let roundStart = nowMs()
     var frames = firstRound ? 0 : 1 // a later round starts because a frame was drawn
     var lastChange: Double? = firstRound ? nil : 0
+    var checkedQuietFrom: Double? = nil
     while true {
       usleep(8_000)
       let s = sim.screenSeed()
@@ -241,7 +254,17 @@ final class Driver {
       }
       let at = Int((nowMs() - start).rounded())
       if lastChange == nil && t >= 500 { return ("no frame drawn in 500 ms", 0) }
-      if let lc = lastChange, t - lc >= (frames >= 12 || animated ? 150 : 500) {
+      if let before, frames < 12, !animated {
+        let quietFrom = lastChange ?? 0
+        if t - quietFrom >= 150 && checkedQuietFrom != quietFrom {
+          checkedQuietFrom = quietFrom
+          let (_, now) = try snapshot(sim.udid)
+          if now.signature != before {
+            return ("\(frames) frames, tree changed by \(at) ms", frames)
+          }
+        }
+      }
+      if let lc = lastChange, t - lc >= (frames >= 12 || animated ? 100 : 500) {
         return ("\(frames) frames, quiet at \(at - Int(t - lc)) ms", frames)
       }
       if nowMs() - start >= 3000 { return ("still drawing at \(at) ms (\(frames) frames)", frames) }
