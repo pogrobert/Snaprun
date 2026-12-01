@@ -126,6 +126,9 @@ func webRoute(method: String, path: String, query: [String: String], settle: Boo
   case ("POST", "/web/tabs"):
     return try web.tabs(
       action: query["action"], index: query["index"].flatMap(Int.init), url: query["url"], settle: settle)
+  case ("POST", "/web/upload"):
+    let paths = (query["paths"] ?? "").split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+    return try web.upload(ref: query["ref"], paths: paths, settle: settle)
   case ("POST", "/web/dialog"):
     return try web.answerDialog(accept: query["action"] != "dismiss", text: query["text"], settle: settle)
   case ("POST", "/web/eval"):

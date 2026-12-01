@@ -387,6 +387,31 @@ const WEB_TOOLS: {
     route: i => ({ path: '/web/tabs', query: { action: str(i.action) ?? 'list', index: str(i.index), url: str(i.url) } }),
   },
   {
+    name: 'web_upload',
+    description:
+      'Uploads local files (absolute paths) to the page, without opening a file picker: through the upload ' +
+      'button `ref` (the click is caught where the page opens its picker), into the file input `ref`, or with no ' +
+      "ref into the page's file input. Returns the settled page; big videos may still be processing on the site.",
+    method: 'POST',
+    properties: {
+      paths: { type: 'array', items: { type: 'string' }, description: 'Absolute paths of the files.' },
+      ref: { type: 'string', description: 'The upload button (or file input) from web_snapshot.' },
+    },
+    route: i => {
+      let paths: unknown = i.paths
+      if (typeof paths === 'string') {
+        try {
+          paths = JSON.parse(paths)
+        } catch {
+          paths = [paths]
+        }
+      }
+      const list = Array.isArray(paths) ? paths.filter((p): p is string => typeof p === 'string' && p !== '') : []
+      if (list.length === 0) return 'Give paths: absolute paths of the files to upload.'
+      return { path: '/web/upload', query: { ref: str(i.ref), paths: list.join('\n') } }
+    },
+  },
+  {
     name: 'web_dialog',
     description:
       'Answers the alert, confirm or prompt open on the page (web_snapshot shows it; the page is blocked until it is ' +
@@ -449,6 +474,7 @@ Reply with exactly ONE JSON object and nothing else. Actions:
 {"action":"back"}
 {"action":"tab","index":2}                  switch to another tab
 {"action":"dialog","accept":true}           answer an open alert, confirm or prompt ("text" for a prompt)
+{"action":"upload","ref":"e7","paths":["/abs/path/video.mp4"]}   ref = the upload button (or file input); only paths named in the goal
 {"action":"wait","ms":1000}                 when the page is still loading
 {"action":"done","evidence":"text on the page that shows success"}
 {"action":"fail","reason":"why the goal cannot be reached"}
@@ -517,6 +543,11 @@ function actionRoute(a: Action, platform: Platform = 'ios'): { path: string; que
         return { path: '/web/tabs', query: { action: 'select', index: s('index') } }
       case 'dialog':
         return { path: '/web/dialog', query: { action: a.accept === false ? 'dismiss' : 'accept', text: s('text') } }
+      case 'upload': {
+        const paths = Array.isArray(a.paths) ? (a.paths as unknown[]).filter(p => typeof p === 'string') : s('path') ? [s('path')] : []
+        if (paths.length === 0) return 'upload needs paths'
+        return { path: '/web/upload', query: { ref: s('ref'), paths: paths.join('\n') } }
+      }
       default:
         return `unknown action ${a.action}`
     }
@@ -673,6 +704,19 @@ function webOptions(
     }
     if (TAPPABLE.has(e.role) || TEXT_ROLES.has(e.role)) {
       options.set(`click_${e.ref}`, { description: `Click the ${what}`, action: { action: 'click', ref: e.ref } })
+    }
+  }
+  // Files named in the goal (absolute paths) can be uploaded through buttons that look like upload buttons.
+  const files = [...goal.matchAll(/(\/(?:[^\s"”'’]+\/)*[^\s"”'’]+\.[A-Za-z0-9]{2,5})/g)].map(m => m[1]!)
+  if (files.length) {
+    for (const e of parseElements(screen)) {
+      if (!/upload|photo|video|image|media|file|select|add/i.test(e.label ?? '')) continue
+      files.forEach((file, i) =>
+        options.set(`upload_${e.ref}_${i}`, {
+          description: `Upload ${file.split('/').pop()} through the ${e.role} "${e.label}"`,
+          action: { action: 'upload', ref: e.ref, paths: [file] },
+        }),
+      )
     }
   }
   const urls = [...goal.matchAll(/\b((?:https?:\/\/)?(?:[a-z0-9-]+\.)+[a-z]{2,}(?:\/[^\s"”')]*)?)/gi)].map(m => m[1]!)
@@ -1226,13 +1270,21 @@ type ViaState = {
   vh: number
   refs: Map<string, number>
   next: number
-  /** The pane's click coordinates are in its screenshot frame, not page pixels. */
-  frame?: { w: number; h: number }
+  /** Click coordinates go in the tool's screenshot frame, not page pixels:
+   * the extension shrinks large windows (1568x764 for a 1920x936 page) once a
+   * screenshot was taken in the tab, the pane always (800x600 for 1024x768).
+   * Learned per page size. */
+  frames: Map<string, { w: number; h: number }>
 }
 
 const viaState: Record<Via, ViaState> = {
-  chrome: { rows: [], vw: 0, vh: 0, refs: new Map(), next: 1 },
-  pane: { rows: [], vw: 0, vh: 0, refs: new Map(), next: 1 },
+  chrome: { rows: [], vw: 0, vh: 0, refs: new Map(), next: 1, frames: new Map() },
+  pane: { rows: [], vw: 0, vh: 0, refs: new Map(), next: 1, frames: new Map() },
+}
+
+function frameOf(text: string): { w: number; h: number } | undefined {
+  const m = /coordinate frame:\s*(\d+)x(\d+)/.exec(text)
+  return m ? { w: Number(m[1]), h: Number(m[2]) } : undefined
 }
 
 /** The browser web_* calls go to: chosen on first use, or named by a call. */
@@ -1240,14 +1292,17 @@ let webBrowser: BrowserName | undefined
 /** Plugin option browser: auto, chrome, pane or own. */
 let webDefault = 'auto'
 let pageScript: string | undefined
+let pageScriptFrom: Promise<string> | undefined
 /** The page script's VERSION, read from it: a page holding another copy gets a new one. */
 let scriptVersion = 0
 const WEB_QUIET_MS = 100
 
 /** Snaprun's page script, from the helper (one script for every browser). */
 async function getPageScript($: EngineInterface): Promise<string> {
-  if (pageScript) return pageScript
+  // Fetched again from a restarted helper (a rebuilt one may carry a new script).
+  if (pageScript && helper && pageScriptFrom === helper) return pageScript
   const r = await callHelper($, 'GET', '/web/script', {})
+  pageScriptFrom = helper
   if (!r.ok) throw new Error(`Could not get the page script from snaprun-helper: ${r.text}`)
   // It crosses to the browser on each new page: lines trimmed, comment lines dropped.
   pageScript = r.text
@@ -1537,8 +1592,16 @@ const VIA_KEYS: Record<string, string> = {
   left: 'ArrowLeft', right: 'ArrowRight', home: 'Home', end: 'End', page_up: 'PageUp', page_down: 'PageDown',
 }
 
-/** A /web/* route served through the extension or the pane. */
+/** A /web/* route served through the extension or the pane. A tab that was
+ * closed (or left the session's group) is replaced once. */
 async function viaRoute($: EngineInterface, via: Via, path: string, q: Query): Promise<{ ok: boolean; text: string }> {
+  const r = await viaRouteOnce($, via, path, q)
+  if (r.ok || !/not in Claude's tab group|No tab with id|tab was closed|Invalid tab/i.test(r.text)) return r
+  viaState[via].tab = undefined
+  return viaRouteOnce($, via, path, q)
+}
+
+async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query): Promise<{ ok: boolean; text: string }> {
   const noTab = await viaEnsureTab($, via)
   if (noTab) return { ok: false, text: noTab }
   await getPageScript($) // its version goes into every read
@@ -1553,26 +1616,39 @@ async function viaRoute($: EngineInterface, via: Via, path: string, q: Query): P
     if (!settle) return { ok: true, text: `${what} (${Date.now() - t0} ms)\n` }
     const r = await viaRead($, via, true, batch.text)
     if (!r.ok) return r
+    // The click reached something other than its target: say so, as an error.
+    if (r.data?.extra?.startsWith('MISSED')) {
+      return { ok: false, text: `${what}: the click ${r.data.extra.slice(8)}, not the target. Nothing else was done.\n${r.text}` }
+    }
     const how = r.data?.how ? `: ${r.data.how}` : ''
     const extra = r.data?.extra ? `; ${r.data.extra}` : ''
     return { ok: true, text: `${what} (${Date.now() - t0} ms in all${how}${extra})\n${r.text}` }
   }
-  // The pane takes clicks in its screenshot's frame (800x600 for a 1024x768
-  // page, say), and wants a screenshot after each page change: learn the frame once.
-  if (via === 'pane' && !viaState.pane.frame) {
-    const shot = await callTool($, `${VIA.pane.prefix}computer`, { action: 'screenshot', scale: 0.1 })
-    const m = /coordinate frame:\s*(\d+)x(\d+)/.exec(shot.text)
-    if (m) viaState.pane.frame = { w: Number(m[1]), h: Number(m[2]) }
+  // Clicks go in the tool's screenshot frame, which differs from page pixels
+  // (see ViaState.frames). Each click batch starts with a tiny screenshot, so
+  // the frame in force is known; the first click at a page size learns it.
+  const st = viaState[via]
+  const sizeKey = `${st.vw}x${st.vh}`
+  const needsFrame = path === '/web/click' || path === '/web/type' || path === '/web/upload'
+  if (needsFrame && st.vw && !st.frames.has(sizeKey)) {
+    const shot = await callTool($, `${VIA[via].prefix}computer`, { action: 'screenshot', scale: 0.1, ...viaTab(via) })
+    const f = frameOf(shot.text)
+    if (f) st.frames.set(sizeKey, f)
   }
-  const scale = via === 'pane' && viaState.pane.frame && viaState.pane.vw ? viaState.pane.frame.w / viaState.pane.vw : 1
+  const frame = st.frames.get(sizeKey)
+  const sx = frame && st.vw ? frame.w / st.vw : 1
+  const sy = frame && st.vh ? frame.h / st.vh : 1
   const click = (x: number, y: number, what: string, double = false) => ({
     name: 'computer',
     input: {
       action: double ? 'double_click' : 'left_click',
-      coordinate: [Math.round(x * scale), Math.round(y * scale)],
+      coordinate: [Math.round(x * sx), Math.round(y * sy)],
       action_summary: `Clicks ${what}`,
     },
   })
+  // Before a click on element i: watch where the press lands (WebScript.js expect()).
+  const expect = (index: number) => js(`(window.__snaprun && __snaprun.expect) ? __snaprun.expect(${index}) : 'none'`)
+  const hitCheck = `if (__snaprun.hit && __snaprun.hit !== 'ok' && __snaprun.hit !== 'none') extra = 'MISSED: landed on ' + __snaprun.hit;`
   const key = (name: string) => {
     const k = VIA_KEYS[name.toLowerCase()] ?? name
     return { name: 'computer', input: { action: 'key', text: k, action_summary: `Presses ${k}` } }
@@ -1581,10 +1657,12 @@ async function viaRoute($: EngineInterface, via: Via, path: string, q: Query): P
   // The pane wants a fresh screenshot before a click by position; give it one and retry.
   const batch = async (items: { name: string; input: Record<string, unknown> }[]) => {
     const clicks = items.some(i => i.name === 'computer' && /click/.test(String(i.input.action)))
-    if (via === 'pane' && clicks) items = [{ name: 'computer', input: { action: 'screenshot', scale: 0.1 } }, ...items]
+    if (clicks) items = [{ name: 'computer', input: { action: 'screenshot', scale: 0.1 } }, ...items]
     const r = await viaBatch($, via, items)
-    const m = /coordinate frame:\s*(\d+)x(\d+)/.exec(r.text)
-    if (via === 'pane' && m) viaState.pane.frame = { w: Number(m[1]), h: Number(m[2]) }
+    // Keep the frame current; if it changed under this click (a resized
+    // window), the hit check reports a miss.
+    const f = frameOf(r.text)
+    if (f && st.vw) st.frames.set(sizeKey, f)
     return r
   }
 
@@ -1607,7 +1685,12 @@ async function viaRoute($: EngineInterface, via: Via, path: string, q: Query): P
         y = Number(q.y)
         what = `${x},${y}`
       } else return { ok: false, text: 'Give ref (from web_snapshot) or both x and y.' }
-      return finish(`Clicked ${what}`, await batch([click(x, y, what, q.count === '2'), ...readItems(via)]))
+      const row = q.ref ? viaRow(via, q.ref) : undefined
+      const watch = row && typeof row !== 'string' ? [expect(row.index)] : []
+      return finish(
+        `Clicked ${what}`,
+        await batch([...watch, click(x, y, what, q.count === '2'), ...readItems(via, true, watch.length ? hitCheck : '')]),
+      )
     }
     case '/web/type': {
       const text = q.text ?? ''
@@ -1621,7 +1704,12 @@ async function viaRoute($: EngineInterface, via: Via, path: string, q: Query): P
           const before = `const c = __snaprun.choose(${row.index}, ${JSON.stringify(text)}); if (c.error) return ${M} + ':error ' + c.error; extra = 'chose ' + c.chose;`
           return finish(`Chose "${shown}" in ${q.ref}`, await batch([...readItems(via, true, before)]))
         }
-        if (!row.states.split(' ').includes('focused')) items.push(click(...viaPoint(via, row), `the ${row.role} "${clipText(row.name, 40)}"`))
+        if (!row.states.split(' ').includes('focused')) {
+          items.push(expect(row.index))
+          items.push(click(...viaPoint(via, row), `the ${row.role} "${clipText(row.name, 40)}"`))
+          // A click that landed elsewhere must not type there: stop the batch.
+          items.push(js(`if (__snaprun.hit && __snaprun.hit !== 'ok' && __snaprun.hit !== 'none') throw new Error('MISSED: the click landed on ' + __snaprun.hit); 1`))
+        }
         items.push(js(`__snaprun.focus(${row.index}, ${q.clear === '1'})`))
         into = ` into ${q.ref}`
       } else if (q.clear === '1') {
@@ -1697,6 +1785,52 @@ async function viaRoute($: EngineInterface, via: Via, path: string, q: Query): P
         return { ok: true, text: 'Closed the tab\n' }
       }
       return { ok: false, text: 'tabs action is list, select, new or close' }
+    }
+    case '/web/upload': {
+      if (via === 'pane') return { ok: false, text: 'Uploading files works in your Chrome and in Snaprun\'s own Chrome, not in the browser pane.' }
+      const paths = (q.paths ?? '').split('\n').filter(Boolean)
+      if (paths.length === 0) return { ok: false, text: 'Give paths.' }
+      // Mark the file input with a label the extension's find can match: the
+      // ref's own input, or the one the page creates and .click()s when its
+      // upload button is pressed (caught, so no native picker opens), or the
+      // page's first.
+      const items: { name: string; input: Record<string, unknown> }[] = []
+      let how = ''
+      if (q.ref) {
+        const row = viaRow(via, q.ref)
+        if (typeof row === 'string') return { ok: false, text: row }
+        const el = `__snaprun.els[${row.index}]`
+        items.push(
+          js(
+            `(() => { const e = ${el}; const f = e && e.type === 'file' ? e : e && e.control && e.control.type === 'file' ? e.control : null; ` +
+              `if (f) { f.setAttribute('aria-label', 'snaprun-upload'); return 'direct'; } ` +
+              `if (!window.__snaprunArmed) { const orig = HTMLInputElement.prototype.click; const pick = HTMLInputElement.prototype.showPicker; ` +
+              `const catchIt = (input) => { window.__snaprunCatch = false; input.setAttribute('aria-label', 'snaprun-upload'); if (!input.isConnected) { input.style.display = 'none'; document.body.appendChild(input); } }; ` +
+              `HTMLInputElement.prototype.click = function () { if (this.type === 'file' && window.__snaprunCatch) return catchIt(this); return orig.call(this); }; ` +
+              `if (pick) HTMLInputElement.prototype.showPicker = function () { if (this.type === 'file' && window.__snaprunCatch) return catchIt(this); return pick.call(this); }; ` +
+              `window.__snaprunArmed = true; } window.__snaprunCatch = true; return 'armed'; })()`,
+          ),
+        )
+        items.push(expect(row.index))
+        items.push(click(...viaPoint(via, row), `the ${row.role} "${clipText(row.name, 40)}"`))
+        items.push(js(`await new Promise(r => setTimeout(r, 400)); window.__snaprunCatch = false; if (__snaprun.hit && __snaprun.hit !== 'ok' && __snaprun.hit !== 'none') throw new Error('MISSED: the click landed on ' + __snaprun.hit); document.querySelector('input[aria-label="snaprun-upload"]') ? 'caught' : 'none'`))
+        how = ` through ${q.ref}`
+      } else {
+        items.push(js(`(() => { const f = document.querySelector('input[type=file]'); if (!f) return 'none'; f.setAttribute('aria-label', 'snaprun-upload'); return 'marked'; })()`))
+      }
+      items.push({ name: 'find', input: { query: 'snaprun-upload file input' } })
+      const found = await batch(items)
+      if (!found.ok) return { ok: false, text: `Could not reach the file input: ${toolText(found.text).slice(0, 300)}` }
+      // A button whose click opened a real picker (a <label>, a plain input) can't be caught here.
+      const line = found.text.split('\n').find(l => /ref_\d+ file-input/.test(l) && /snaprun-upload/.test(l)) ??
+        found.text.split('\n').find(l => /ref_\d+ file-input/.test(l))
+      const ref = line ? /(ref_\d+)/.exec(line)?.[1] : undefined
+      if (!ref) return { ok: false, text: `No file input appeared${q.ref ? ` when ${q.ref} was clicked` : ' on the page'}. Try the upload button's ref, or web_snapshot.` }
+      const up = await callTool($, `${VIA[via].prefix}file_upload`, { ref, paths, ...viaTab(via) })
+      if (!up.ok) return { ok: false, text: `Upload failed: ${toolText(up.text)}` }
+      const r = await viaRead($, via, true)
+      const names = paths.map(p => p.split('/').pop()).join(', ')
+      return r.ok ? { ok: true, text: `Uploaded ${names}${how} (${Date.now() - t0} ms in all)\n${r.text}` } : r
     }
     case '/web/dialog':
       return {

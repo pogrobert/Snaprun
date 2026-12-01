@@ -83,6 +83,7 @@ final class Browser {
   private var pages: [String] = []  // page targets, in the order they opened
   private var popup: String?  // a tab the current one opened
   private var ours: Set<String> = []  // in the person's Chrome: the tabs Snaprun opened
+  private var chooser: Int?  // the file input a click asked to open a picker for
 
   private func locked<T>(_ body: () -> T) -> T {
     lock.lock()
@@ -323,6 +324,8 @@ final class Browser {
       dialog = (p["type"] as? String ?? "alert", p["message"] as? String ?? "")
     case "Page.javascriptDialogClosed":
       dialog = nil
+    case "Page.fileChooserOpened":
+      chooser = p["backendNodeId"] as? Int
     default:
       break
     }
@@ -353,6 +356,16 @@ final class Browser {
       }
     }
     throw HelperError("The page kept changing; try again")
+  }
+
+  /// The remote object an expression in Snaprun's world evaluates to, or nil.
+  private func evalObject(_ expression: String) throws -> String? {
+    let (cdp, s) = try connect()
+    let context = try worldContext(cdp, s)
+    let r = try cdp.send("Runtime.evaluate", ["expression": expression, "contextId": context], session: s)
+    let result = r["result"] as? [String: Any]
+    if result?["subtype"] as? String == "null" { return nil }
+    return result?["objectId"] as? String
   }
 
   private func worldContext(_ cdp: CDP, _ s: String) throws -> Int {
@@ -790,6 +803,52 @@ final class Browser {
       }
     default:
       throw HelperError("tabs action is list, select, new or close")
+    }
+  }
+
+  /// Puts files into a file input: the one `ref` is, or the one a click on
+  /// `ref` (an upload button) asks to open a picker for, caught before any
+  /// picker opens; with no ref, the page's first file input.
+  func upload(ref: String?, paths: [String], settle: Bool) throws -> String {
+    for path in paths where !FileManager.default.fileExists(atPath: path) {
+      throw HelperError("No file at \(path)")
+    }
+    guard !paths.isEmpty else { throw HelperError("upload needs paths") }
+    return try act(settle: settle) {
+      let (cdp, s) = try connect()
+      var params: [String: Any] = ["files": paths]
+      var how = ""
+      if let ref {
+        let row = try row(ref)
+        let el = "__snaprun.els[\(row.index)]"
+        if let id = try evalObject(
+          "(\(el) && \(el).type === 'file') ? \(el) : (\(el) && \(el).control && \(el).control.type === 'file') ? \(el).control : null")
+        {
+          params["objectId"] = id
+          how = " into \(ref)"
+        } else {
+          locked { chooser = nil }
+          try cdp.send("Page.setInterceptFileChooserDialog", ["enabled": true], session: s)
+          defer { _ = try? cdp.send("Page.setInterceptFileChooserDialog", ["enabled": false], session: s, timeout: 2) }
+          let (px, py) = try point(ref, row)
+          try mouse(px, py)
+          let deadline = nowMs() + 3000
+          while locked({ chooser }) == nil && nowMs() < deadline { usleep(20_000) }
+          guard let node = locked({ chooser }) else {
+            throw HelperError("Clicking \(ref) opened no file chooser. Give the ref of the upload button, or none to use the page's file input.")
+          }
+          params["backendNodeId"] = node
+          how = " through \(ref)"
+        }
+      } else {
+        guard let id = try evalObject("document.querySelector('input[type=file]')") else {
+          throw HelperError("No file input on the page: give the ref of the upload button.")
+        }
+        params["objectId"] = id
+      }
+      try cdp.send("DOM.setFileInputFiles", params, session: s, timeout: 60)
+      let names = paths.map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")
+      return "Uploaded \(names)\(how)"
     }
   }
 

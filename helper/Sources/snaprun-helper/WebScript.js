@@ -11,7 +11,7 @@
 // (aria-labelledby, aria-label, <label>, alt, text, title, placeholder).
 (() => {
   // Bump with every change: a page holding an older copy gets this one.
-  const VERSION = 3;
+  const VERSION = 5;
   if (window.__snaprun && window.__snaprun.version === VERSION) return;
   const S = (window.__snaprun = { version: VERSION, els: [], last: performance.now() });
   const flat = (s) => (s || '').replace(/\s+/g, ' ').trim();
@@ -394,6 +394,29 @@
     };
     tick();
   });
+
+  // Watches where the next pointer press lands, so a click sent by position
+  // through another tool (the extension, the pane) can be checked: S.hit is
+  // 'ok' when it reached element i (or what labels it), else what it hit.
+  S.expect = (i) => {
+    const el = S.els[i];
+    S.hit = 'none';
+    if (!el || !el.isConnected) return 'gone';
+    const on = (e) => {
+      removeEventListener('pointerdown', on, true);
+      const path = e.composedPath ? e.composedPath() : [e.target];
+      const t = path[0] || e.target;
+      // An element that ignores the pointer (pointer-events: none) passes the
+      // press to what encloses it: that counts only inside the target's box.
+      const r = el.getBoundingClientRect();
+      const inside = e.clientX >= r.left - 1 && e.clientX <= r.right + 1 && e.clientY >= r.top - 1 && e.clientY <= r.bottom + 1;
+      const ok = path.includes(el) || (inside && t && t.contains && t.contains(el)) || (el.labels && [...el.labels].some((l) => path.includes(l)));
+      const what = t && t.tagName ? t.tagName.toLowerCase() + (t.id ? '#' + t.id : '') + (flat(t.innerText || '') ? ' "' + cut(flat(t.innerText), 50) + '"' : '') : '?';
+      S.hit = ok ? 'ok' : what + ' at ' + Math.round(e.clientX) + ',' + Math.round(e.clientY);
+    };
+    addEventListener('pointerdown', on, true);
+    return 'armed';
+  };
 
   // Settle state: ms since the last DOM change or scroll, finite animations running.
   S.quiet = () => {

@@ -22,8 +22,13 @@ People need their own profile and sign-ins, so the `web_*` tools and `web_do` ta
   - **Results are cut at 1,000 characters**, per batch item. The read stays in the page (`__snaprun.out`), and the same batch fetches it in 900-character pieces, each closed by a marker. In the mod's copy of a batch's output, items are separated by a character the extension's display doesn't show.
   - **Its tools act only in the session's own tab group.** Snaprun opens its tab there and never touches the person's other tabs.
   - **Page dialogs** (alert, confirm) can't be answered through it.
-- **Clicks through the extension are real clicks** at page-pixel coordinates (`isTrusted` true, measured).
-- **The pane needs two adjustments.** It takes clicks in its screenshot's coordinate frame (800×600 for a 1024×768 page), not page pixels, and wants a fresh screenshot after a page change. So each pane batch with a click starts with a 0.1-scale screenshot, and the click is scaled to the frame. A hidden pane has a 0×0 page, and the listing says so.
+- **Clicks through the extension and the pane are real clicks** (`isTrusted` true). They are given in the tool's screenshot coordinate frame, not page pixels:
+  - The extension takes page pixels in a tab where no screenshot has been taken yet. After any screenshot it uses a scaled frame: 1568×764 for a 1920×936 page.
+  - The pane always uses a scaled frame: 800×600 for a 1024×768 page.
+  - So every click batch starts with a 0.1-scale screenshot, the frame is learned per page size, and clicks are scaled to it.
+  - The first version passed page pixels to the extension. A real social-media scheduling run caught it: clicks landed 1.22× too far right and down.
+- **Every click by ref is checked.** The page script watches where the press lands (`expect()`). If it reaches another element, the call fails with what it hit, and typing or uploading after it stops. A click into a moved element fails as "landed on html … at 633,292".
+- **A hidden pane has a 0×0 page,** and the listing says so.
 - **Measured costs from the mod, through the extension:**
   - Any call: ~160 ms; the first of a session, ~700 ms.
   - A click: 262 ms.
@@ -99,6 +104,15 @@ Chrome's own `networkIdle` lifecycle event was not used: it came 0.5–0.9 s aft
 - **The script at document start saved ~100 ms per navigation.** Before, the DOM clock started at the first call after the load, so every navigation paid another full 100 ms of quiet: DOM quiet came 105 ms after network quiet. It now comes 2 ms after.
 - **In-page actions cost ~100 ms, almost all of it the quiet window.** `SNAPRUN_WEB_QUIET_MS` sets the window, for tuning. A shorter one would speed every action up and miss slower re-renders.
 - **Known gap: changes on a timer.** A change a page makes 600 ms after a click, with no request, arrives after settle ends. Seeing page timers would mean hooking `setTimeout` in the page's own world, where the page could see it. `web_do` has a `wait` action for this case.
+
+## Uploads (`web_upload`)
+
+- **Snaprun's own Chrome:** `Page.setInterceptFileChooserDialog` catches the picker the upload button's click opens, then `DOM.setFileInputFiles` fills it.
+- **The extension:**
+  - The page script patches `HTMLInputElement.prototype.click` and `showPicker`, so the file input the page creates and opens is caught and labelled `snaprun-upload`.
+  - The extension's `find` gives that input's ref, and its `file_upload` fills it (10 MB per call).
+- **Both page styles work:** an input the page creates on click (Meta) and a hidden input behind a button (TikTok). Uploads take 0.15 s in Snaprun's Chrome and ~1.1 s through the extension.
+- **The pane can't upload.**
 
 ## web_do runs (Opus deciding)
 
