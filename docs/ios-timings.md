@@ -145,6 +145,21 @@ The blink rule ended four of these waits ("tree unchanged: a blink, not a change
 - A focused text field's cursor fades in about 5 frames every 0.5–0.65 s, which kept re-triggering the recheck round. A recheck that sees 6 frames or fewer and leaves the tree unchanged now ends the wait.
 - The display's damage-rectangle callback (`registerCallbackWithUUID:damageRectanglesCallback:`) fires per frame from our process but delivers empty rectangle lists, so it cannot yet tell a cursor from a screen change.
 
+## The goal loop: which decision model (2026-12-01, night)
+
+`ios_do(goal, success)` runs the loop in the mod: one `$.model.complete` call per step (effort `low`, the fixed rules marked for caching, a prompt of about 3,600 tokens: rules, goal, step history, current screen), then the helper acts and returns the settled screen. Same simulator, Settings restarted before each run, the three models back to back per goal. Load average 100+ during goal 1 (another session's Expo server and simulator), about 10 for goals 2 and 3.
+
+| Goal | Haiku 5.5 | Sonnet 5.5 | Opus 5.5 |
+|---|---|---|---|
+| Find the iOS version | 2 actions, 12.7 s; decisions 0.9 / 1.6 / 2.5 s | 2 actions, 13.3 s; 0.9 / 3.2 / 2.1 s | 2 actions, **7.4 s**; 0.6 / 0.9 / 0.8 s |
+| Turn on Dark Mode | 2 actions, 7.4 s; 0.8 / 1.0 / 2.0 s | 2 actions, 9.0 s; 1.0 / 2.6 / 2.0 s | 2 actions, **5.3 s**; 0.8 / 0.8 / 0.9 s |
+| Open Developer (needs a scroll) | 2 actions, 13.0 s; 2.3 / 2.7 / 1.9 s | 3 actions, 17.6 s (a needless relaunch); 3.0 / 3.4 / 2.9 / 1.8 s | 2 actions, **9.1 s**; 0.8 / 1.0 / 1.6 s |
+
+- Every run reached its goal. Opus was fastest per decision (median ~0.85 s against ~1.9 s for Haiku and ~2.4 s for Sonnet) and took no wasted step, so it is the default. Haiku also wrote longer replies (84–206 output tokens against 62–119). Small sample: 3 goals, about 9 decisions per model. Fast mode or server load on the day may favour one model; re-measure when that changes.
+- The first Haiku Dark Mode run took 10 actions and 47.6 s: the listing did not say which option was chosen, so the model kept re-tapping "Dark". Adding `AXSelected` to the listing (`selected`) fixed it (2 actions, 7.4 s). Perception gaps cost more than model speed.
+- A step's time is now roughly half the decision and half act+settle (1–3.6 s). The final `done` decision is a whole model call of its own.
+- Long screens cost tokens: the Developer page lists 60 elements, 44 of them off screen.
+
 ## Not done yet
 
 - Orientation: input assumes portrait points.

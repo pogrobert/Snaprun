@@ -282,6 +282,7 @@ static NSArray *SBAttributes;
   e.frame = [frame isKindOfClass:NSValue.class] ? [frame rectValue] : CGRectZero;
   id enabled = attrs[@"AXEnabled"];
   e.enabled = enabled ? [enabled boolValue] : YES;
+  e.selected = [attrs[@"AXSelected"] boolValue];
   e.depth = depth;
   e.platformElement = element;
   [out addObject:e];
@@ -292,7 +293,8 @@ static NSArray *SBAttributes;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
     SBAttributes = @[
-      @"AXRole", @"AXSubrole", @"AXDescription", @"AXTitle", @"AXValue", @"AXIdentifier", @"AXFrame", @"AXEnabled"
+      @"AXRole", @"AXSubrole", @"AXDescription", @"AXTitle", @"AXValue", @"AXIdentifier", @"AXFrame", @"AXEnabled",
+      @"AXSelected"
     ];
   });
   id app = ((id (*)(id, SEL, unsigned, id))objc_msgSend)(

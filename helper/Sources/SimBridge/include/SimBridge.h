@@ -12,6 +12,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) NSString *identifier;
 @property (nonatomic) CGRect frame;                  // device points, top-left origin
 @property (nonatomic) BOOL enabled;
+@property (nonatomic) BOOL selected;                 // AXSelected: a chosen option, tab or segment
 @property (nonatomic) NSInteger depth;               // 0 for the application
 /// The AXPMacPlatformElement it was read from, for an accessibility press.
 @property (nonatomic, strong, nullable) id platformElement;

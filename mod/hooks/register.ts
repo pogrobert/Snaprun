@@ -245,6 +245,207 @@ const INPUT_TOOLS: {
   },
 ]
 
+// --- The goal loop ----------------------------------------------------------
+//
+// ios_do runs the inner loop that would otherwise cost Claude one turn per
+// action: a cheap decision model reads the screen listing and picks one
+// action, the helper performs it and returns the settled screen, and that
+// screen feeds the next pick. One model call per step, no separate reads.
+
+const DECIDER_RULES = `You drive an iOS Simulator toward a goal, one action at a time.
+
+Each turn you get the goal, what counts as success, the steps taken so far with their outcomes, and the CURRENT screen: one line per accessibility element, as
+  ref role "label" = "value" #identifier @x,y wxh [disabled] [selected] [offscreen]
+(points, origin top-left; the first line names the frontmost app).
+
+Reply with exactly ONE JSON object and nothing else. Actions:
+{"action":"tap","ref":"e12"}
+{"action":"tap","x":201,"y":416}            only when no element fits
+{"action":"type","ref":"e5","text":"hello","clear":true,"submit":true}   ref = the text field; clear and submit optional
+{"action":"key","name":"return"}            return, delete, escape, tab, space, up, down, left, right
+{"action":"scroll","direction":"down","until":"Privacy"}   direction is where the content you want is; until optional; "ref" scrolls inside an element
+{"action":"swipe","x1":201,"y1":650,"x2":201,"y2":350}
+{"action":"button","name":"home"}           home, lock, side, siri, volumeup, volumedown
+{"action":"launch","bundle_id":"com.apple.Preferences"}
+{"action":"open_url","url":"https://example.com"}
+{"action":"wait","ms":1000}                 when the screen is still loading
+{"action":"done","evidence":"text on screen that shows success"}
+{"action":"fail","reason":"why the goal cannot be reached"}
+
+Rules:
+- Use refs from the CURRENT screen only.
+- Reply done only when the current screen shows the success condition; quote it as evidence. "selected" marks the chosen option, tab or segment; switches show = "on" or = "off".
+- To go back, tap the element with #BackButton.
+- If an action left the screen unchanged, try something else; after three failed attempts at the same thing, reply fail.
+- Do not erase, reset, sign out, delete data, change passwords or buy anything unless the goal says so.`
+
+type Action = { action: string } & Record<string, unknown>
+
+/** Splits a helper reply into its notes and the screen listing after them. */
+function splitScreen(text: string): { note: string; screen: string } {
+  const lines = text.split('\n')
+  const i = lines.findIndex(l => /: \d+ elements, read in \d+ ms$/.test(l))
+  if (i < 0) return { note: text.trim(), screen: '' }
+  return { note: lines.slice(0, i).join('\n').trim(), screen: lines.slice(i).join('\n').trim() }
+}
+
+function parseAction(text: string): Action | undefined {
+  const match = /\{[\s\S]*\}/.exec(text)
+  if (!match) return undefined
+  try {
+    const value: unknown = JSON.parse(match[0])
+    if (value && typeof value === 'object' && typeof (value as Action).action === 'string') return value as Action
+  } catch {}
+  return undefined
+}
+
+/** Maps a decided action onto a helper route, or a reason it can't run. */
+function actionRoute(a: Action): { path: string; query: Query } | string {
+  const s = (k: string) => str(a[k])
+  const flag = (k: string) => (a[k] === true ? '1' : undefined)
+  switch (a.action) {
+    case 'tap':
+      if (s('ref')) return { path: '/tap', query: { ref: s('ref') } }
+      if (s('x') && s('y')) return { path: '/tap', query: { x: s('x'), y: s('y') } }
+      return 'tap needs ref, or x and y'
+    case 'type':
+      if (s('text') === undefined) return 'type needs text'
+      return { path: '/type', query: { text: s('text'), ref: s('ref'), clear: flag('clear'), submit: flag('submit') } }
+    case 'key':
+      return { path: '/key', query: { name: s('name') ?? 'return' } }
+    case 'scroll':
+      return { path: '/scroll', query: { direction: s('direction') ?? 'down', ref: s('ref'), until: s('until') } }
+    case 'swipe':
+      return { path: '/swipe', query: { x1: s('x1'), y1: s('y1'), x2: s('x2'), y2: s('y2'), duration_ms: s('duration_ms') } }
+    case 'button':
+      return { path: '/button', query: { name: s('name') ?? 'home' } }
+    case 'launch':
+      return { path: '/app', query: { action: 'launch', bundle_id: s('bundle_id') } }
+    case 'open_url':
+      return { path: '/app', query: { action: 'open_url', url: s('url') } }
+    default:
+      return `unknown action ${a.action}`
+  }
+}
+
+function brief(a: Action): string {
+  const { action, ...rest } = a
+  const args = Object.entries(rest)
+    .map(([k, v]) => `${k}=${typeof v === 'string' ? JSON.stringify(v.length > 40 ? v.slice(0, 39) + '…' : v) : String(v)}`)
+    .join(' ')
+  return args ? `${action} ${args}` : action
+}
+
+const ms = (t: number) => `${Math.round(t)} ms`
+
+async function runGoal(
+  $: EngineInterface,
+  input: { goal: string; success?: string; maxSteps: number; udid?: string; model: string },
+): Promise<{ ok: boolean; text: string }> {
+  const started = Date.now()
+  const steps: string[] = [] // what the decider sees as history
+  const log: string[] = [] // what Claude gets back
+  let tokensIn = 0
+  let tokensOut = 0
+  let modelMs = 0
+  let actMs = 0
+
+  const first = await callHelper($, 'GET', '/snapshot', { udid: input.udid })
+  if (!first.ok) return { ok: false, text: first.text }
+  let screen = splitScreen(first.text).screen
+  let lastKey = ''
+  let repeats = 0
+  let outcome: { ok: boolean; line: string } | undefined
+
+  for (let step = 1; step <= input.maxSteps && !outcome; step++) {
+    $.ui.status(`Snaprun: step ${step}/${input.maxSteps}: ${input.goal.slice(0, 50)}`)
+    const prompt =
+      `Goal: ${input.goal}\n` +
+      `Success when: ${input.success ?? 'the goal is plainly done on screen'}\n` +
+      `Steps so far:\n${steps.length ? steps.join('\n') : '(none)'}\n\n` +
+      `Current screen:\n${screen}\n\nNext action (one JSON object):`
+    let action: Action | undefined
+    let reply = ''
+    for (let attempt = 0; attempt < 2 && !action; attempt++) {
+      const t = Date.now()
+      const r = await $.model.complete({
+        model: input.model,
+        system: [{ text: DECIDER_RULES, cache: true }],
+        prompt: attempt === 0 ? prompt : `${prompt}\n(Your last reply was not one JSON action: ${reply.slice(0, 120)})`,
+        maxTokens: 300,
+        effort: 'low',
+        timeoutMs: 30000,
+      })
+      modelMs += Date.now() - t
+      if (!r.isAnswered) {
+        outcome = { ok: false, line: `the decision model did not answer (${r.reason})` }
+        break
+      }
+      tokensIn += r.usage.input_tokens + r.usage.cache_read_input_tokens + r.usage.cache_creation_input_tokens
+      tokensOut += r.usage.output_tokens
+      reply = r.text
+      action = parseAction(r.text)
+      log.push(`${step}. model ${ms(Date.now() - t)}`)
+    }
+    if (outcome) break
+    if (!action) {
+      outcome = { ok: false, line: `the decision model gave no action: ${reply.slice(0, 200)}` }
+      break
+    }
+
+    if (action.action === 'done') {
+      log[log.length - 1] += ` → done: ${str(action.evidence) ?? ''}`
+      outcome = { ok: true, line: `Done in ${step - 1} actions. Evidence: ${str(action.evidence) ?? '(none given)'}` }
+      break
+    }
+    if (action.action === 'fail') {
+      log[log.length - 1] += ` → fail: ${str(action.reason) ?? ''}`
+      outcome = { ok: false, line: `The decision model gave up: ${str(action.reason) ?? '(no reason)'}` }
+      break
+    }
+
+    const t = Date.now()
+    let note: string
+    const before = screen
+    if (action.action === 'wait') {
+      const wait = Math.min(Math.max(Number(action.ms) || 1000, 100), 5000)
+      await $.clock.sleep(wait)
+      const r = await callHelper($, 'GET', '/snapshot', { udid: input.udid })
+      note = `waited ${wait} ms`
+      if (r.ok) screen = splitScreen(r.text).screen
+    } else {
+      const route = actionRoute(action)
+      if (typeof route === 'string') {
+        note = `refused: ${route}`
+      } else {
+        const r = await callHelper($, 'POST', route.path, { ...route.query, udid: input.udid })
+        const parts = splitScreen(r.text)
+        if (r.ok && parts.screen) screen = parts.screen
+        note = r.ok ? (parts.note.split('\n')[0] ?? '') : `error: ${parts.note.split('\n')[0] ?? r.text.slice(0, 160)}`
+      }
+    }
+    actMs += Date.now() - t
+    const changed = screen !== before
+    const key = brief(action)
+    repeats = key === lastKey && !changed ? repeats + 1 : 0
+    lastKey = key
+    const shortNote = note.replace(/\s*\(find .*$/, '').slice(0, 160)
+    steps.push(`${step}. ${key} → ${shortNote}${changed ? '' : ' [screen unchanged]'}`)
+    log[log.length - 1] += `, ${key}: act+settle ${ms(Date.now() - t)}${changed ? '' : ' (screen unchanged)'}`
+    if (repeats >= 2) outcome = { ok: false, line: `Stopped: "${key}" left the screen unchanged three times.` }
+  }
+  $.ui.status(undefined)
+
+  const total = Date.now() - started
+  const head = outcome ?? { ok: false, line: `Stopped after ${input.maxSteps} steps without reaching the goal.` }
+  const text =
+    `${head.line}\n` +
+    `${steps.length} actions in ${(total / 1000).toFixed(1)} s (model ${(modelMs / 1000).toFixed(1)} s, ` +
+    `act+settle ${(actMs / 1000).toFixed(1)} s); ${input.model}: ${tokensIn} tokens in, ${tokensOut} out.\n` +
+    `Steps:\n${log.join('\n')}\n\nFinal screen:\n${screen}\n`
+  return { ok: head.ok, text }
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.tool.register({
@@ -259,7 +460,7 @@ export const register: Register = on => {
       description:
         "Reads the iOS Simulator's current screen from its accessibility tree, in tens of ms, as compact text: " +
         'a header line, then one line per element: ref (e12), role, "label", = "value", #identifier, ' +
-        '@x,y wxh (points, top-left origin), and disabled/offscreen when so. ' +
+        '@x,y wxh (points, top-left origin), and disabled/selected/offscreen when so. ' +
         'Use it instead of a screenshot to see what is on screen, and pass a ref to ios_tap. ' +
         'An element keeps its ref across reads while it stays on screen.',
       inputSchema: { type: 'object', properties: { ...udidProperty } },
@@ -285,6 +486,31 @@ export const register: Register = on => {
           },
           ...udidProperty,
         },
+      },
+      isDeferred: false,
+    })
+    await $.tool.register({
+      name: 'ios_do',
+      description:
+        'Reaches a goal on the iOS Simulator by itself: a decision model (Opus by default) reads the screen, ' +
+        'picks one action at a time (tap, type, scroll, swipe, keys, buttons, launch, open_url) and Snaprun performs ' +
+        'it and waits for the screen to settle, until the model sees the success condition, gives up, or max_steps ' +
+        'runs out. One call replaces a tool call per tap. Returns whether it succeeded, each step with its timing, ' +
+        'and the final screen: check that screen before relying on the result. Use the single-action tools for ' +
+        'precise or risky steps.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          goal: { type: 'string', description: 'What to do, in plain words: "Turn on Dark Mode in Settings".' },
+          success: {
+            type: 'string',
+            description: 'What the screen shows when it is done: "the Dark appearance is selected".',
+          },
+          max_steps: { type: 'number', description: 'Most actions to take (default 12, at most 40).' },
+          model: { type: 'string', description: 'The decision model: an alias or id (default opus; in tests it decided fastest).' },
+          ...udidProperty,
+        },
+        required: ['goal'],
       },
       isDeferred: false,
     })
@@ -338,6 +564,27 @@ export const register: Register = on => {
       })
       return ok ? { result: text } : { deny: text }
     } catch (error) {
+      return { deny: String(error instanceof Error ? error.message : error) }
+    }
+  }).catch(() => ({ deny: 'Snaprun failed to answer; try again.' }))
+
+  on('tool.run', { tool: 'mcp__snaprun__ios_do' }, async ($, e) => {
+    const input: Record<string, unknown> = e
+    const goal = str(input.goal)
+    if (!goal) return { deny: 'Give a goal.' }
+    try {
+      const { ok, text } = await runGoal($, {
+        goal,
+        success: str(input.success),
+        maxSteps: Math.min(Math.max(Number(input.max_steps) || 12, 1), 40),
+        udid: str(input.udid),
+        model: str(input.model) ?? 'opus',
+      })
+      // A goal not reached is still a useful answer (the steps and the screen),
+      // so it is a result, not an error.
+      return { result: ok ? text : `NOT DONE. ${text}` }
+    } catch (error) {
+      $.ui.status(undefined)
       return { deny: String(error instanceof Error ? error.message : error) }
     }
   }).catch(() => ({ deny: 'Snaprun failed to answer; try again.' }))

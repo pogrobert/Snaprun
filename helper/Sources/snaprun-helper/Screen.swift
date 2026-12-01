@@ -28,7 +28,7 @@ struct Screen {
   var signature: String {
     items.map { i in
       let f = i.element.frame
-      return "\(i.ref)|\(i.element.value ?? "")|\(Int(f.minX)),\(Int(f.minY)),\(Int(f.width)),\(Int(f.height))"
+      return "\(i.ref)|\(i.element.value ?? "")|\(i.element.selected ? "s" : "")|\(Int(f.minX)),\(Int(f.minY)),\(Int(f.width)),\(Int(f.height))"
     }.joined(separator: ";")
   }
 
@@ -116,6 +116,7 @@ func describe(_ item: Item) -> String {
   let f = e.frame
   line += " @\(Int(f.minX.rounded())),\(Int(f.minY.rounded())) \(Int(f.width.rounded()))x\(Int(f.height.rounded()))"
   if !e.enabled { line += " disabled" }
+  if e.selected { line += " selected" }
   if item.offscreen { line += " offscreen" }
   return line
 }
