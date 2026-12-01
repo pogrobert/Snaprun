@@ -12,6 +12,10 @@ import SimBridge
 //
 // Served routes (query parameters, no body):
 //   GET /ping, GET /devices, GET /snapshot?udid=, POST /tap?udid=&ref=|x=&y=&press=1&settle=0
+//   POST /swipe?x1=&y1=&x2=&y2=&duration_ms=   POST /scroll?direction=&ref=&until=
+//   POST /type?text=&ref=&clear=1&submit=1     POST /key?name=   POST /button?name=
+//   POST /app?action=launch|terminate|restart|open_url&bundle_id=&url=
+// Every input takes udid= and settle=0 (return right after the input).
 // A 200 answer is text/plain; an error is 4xx/5xx with the message as text.
 
 let driver = Driver()
@@ -34,6 +38,7 @@ func run(_ block: () throws -> String) {
 // MARK: - Routes
 
 func route(method: String, path: String, query: [String: String]) -> (Int, String) {
+  let settle = query["settle"] != "0"
   do {
     switch (method, path) {
     case (_, "/ping"):
@@ -51,6 +56,30 @@ func route(method: String, path: String, query: [String: String]) -> (Int, Strin
       let text = try driver.tap(
         udid: query["udid"], ref: query["ref"], point: point, press: query["press"] == "1", settle: query["settle"] != "0")
       return (200, text)
+    case ("POST", "/swipe"):
+      let n = { (k: String) -> Double? in query[k].flatMap(Double.init) }
+      guard let x1 = n("x1"), let y1 = n("y1"), let x2 = n("x2"), let y2 = n("y2") else {
+        return (422, "swipe needs x1, y1, x2, y2\n")
+      }
+      return (200, try driver.swipe(
+        udid: query["udid"], from: CGPoint(x: x1, y: y1), to: CGPoint(x: x2, y: y2),
+        durationMs: n("duration_ms") ?? 300, settle: settle))
+    case ("POST", "/scroll"):
+      return (200, try driver.scroll(
+        udid: query["udid"], direction: query["direction"] ?? "down", ref: query["ref"], until: query["until"],
+        settle: settle))
+    case ("POST", "/type"):
+      return (200, try driver.type(
+        udid: query["udid"], text: query["text"] ?? "", ref: query["ref"], clear: query["clear"] == "1",
+        submit: query["submit"] == "1", settle: settle))
+    case ("POST", "/key"):
+      return (200, try driver.key(udid: query["udid"], name: query["name"] ?? "", settle: settle))
+    case ("POST", "/button"):
+      return (200, try driver.button(udid: query["udid"], name: query["name"] ?? "", settle: settle))
+    case ("POST", "/app"):
+      return (200, try driver.app(
+        udid: query["udid"], action: query["action"] ?? "", bundleID: query["bundle_id"], url: query["url"],
+        settle: settle))
     default:
       return (404, "No route \(method) \(path)\n")
     }
@@ -198,6 +227,17 @@ case "tap":
       udid: arg("udid", args), ref: arg("ref", args), point: point, press: args.contains("--press"),
       settle: !args.contains("--no-settle"))
   }
+case "do":
+  // snaprun-helper do <route> [key=value ...]: any POST route, for testing.
+  guard args.count >= 2 else { fail("usage: snaprun-helper do <swipe|scroll|type|key|button|app|tap> key=value ...") }
+  var q: [String: String] = [:]
+  for kv in args.dropFirst(2) {
+    let parts = kv.split(separator: "=", maxSplits: 1)
+    q[String(parts[0])] = parts.count > 1 ? String(parts[1]) : ""
+  }
+  let (status, body) = route(method: "POST", path: "/" + args[1], query: q)
+  print(body, terminator: "")
+  exit(status == 200 ? 0 : 1)
 case "bench":
   run { try bench(udid: arg("udid", args), n: arg("n", args).flatMap(Int.init) ?? 10) }
 default:

@@ -145,6 +145,106 @@ const udidProperty = {
   },
 }
 
+const settleProperty = {
+  settle: {
+    type: 'boolean',
+    description: 'Wait for the screen to settle and return it (default true). false returns right after the input.',
+  },
+}
+
+type Query = Record<string, string | undefined>
+
+/** The input tools beyond tap: each maps its arguments onto one helper route. */
+const INPUT_TOOLS: {
+  name: string
+  description: string
+  properties: Record<string, unknown>
+  route: (input: Record<string, unknown>) => { path: string; query: Query } | string
+}[] = [
+  {
+    name: 'ios_scroll',
+    description:
+      'Scrolls the iOS Simulator screen, or the element `ref`, so content further in `direction` comes into view ' +
+      '("down" shows what is below). Each step drags about 40% of the area and stops without a fling. With `until`, ' +
+      'keeps scrolling (up to 10 steps) until an element whose label or identifier contains that text is wholly on ' +
+      'screen, or the content stops moving. Returns the settled screen.',
+    properties: {
+      direction: { type: 'string', enum: ['down', 'up', 'left', 'right'] },
+      ref: { type: 'string', description: 'Scroll inside this element (a list, a carousel) instead of the screen.' },
+      until: { type: 'string', description: 'Text to scroll to.' },
+    },
+    route: i => ({ path: '/scroll', query: { direction: str(i.direction) ?? 'down', ref: str(i.ref), until: str(i.until) } }),
+  },
+  {
+    name: 'ios_swipe',
+    description:
+      'Drags one finger on the iOS Simulator from (x1, y1) to (x2, y2) in points over duration_ms (default 300), ' +
+      'then lifts: for sliders, dismissing sheets, carousels and anything ios_scroll does not cover. ' +
+      'Returns the settled screen.',
+    properties: {
+      x1: { type: 'number' },
+      y1: { type: 'number' },
+      x2: { type: 'number' },
+      y2: { type: 'number' },
+      duration_ms: { type: 'number' },
+    },
+    route: i => {
+      const [x1, y1, x2, y2] = [str(i.x1), str(i.y1), str(i.x2), str(i.y2)]
+      if (!x1 || !y1 || !x2 || !y2) return 'Give x1, y1, x2 and y2.'
+      return { path: '/swipe', query: { x1, y1, x2, y2, duration_ms: str(i.duration_ms) } }
+    },
+  },
+  {
+    name: 'ios_type',
+    description:
+      'Types into the iOS Simulator with key events. With `ref`, taps that field first. `clear` replaces what the ' +
+      'field holds; `submit` presses Return after. Text a US keyboard cannot type (é, emoji) needs `ref` and is set ' +
+      'as the field\'s value through accessibility. Or give `key` alone to press one key: return, delete, escape, ' +
+      'tab, space, up, down, left, right. Returns the settled screen.',
+    properties: {
+      text: { type: 'string' },
+      ref: { type: 'string', description: 'The field to type into, from ios_snapshot.' },
+      clear: { type: 'boolean' },
+      submit: { type: 'boolean' },
+      key: { type: 'string', description: 'A key to press instead of typing text.' },
+    },
+    route: i => {
+      const key = str(i.key)
+      if (key) return { path: '/key', query: { name: key } }
+      const text = str(i.text)
+      if (text === undefined) return 'Give text, or key.'
+      return {
+        path: '/type',
+        query: { text, ref: str(i.ref), clear: i.clear === true ? '1' : undefined, submit: i.submit === true ? '1' : undefined },
+      }
+    },
+  },
+  {
+    name: 'ios_button',
+    description:
+      'Presses an iOS Simulator hardware button: home (go to the home screen), lock, side, siri, volumeup or ' +
+      'volumedown. Returns the settled screen.',
+    properties: { name: { type: 'string', enum: ['home', 'lock', 'side', 'siri', 'volumeup', 'volumedown'] } },
+    route: i => ({ path: '/button', query: { name: str(i.name) ?? 'home' } }),
+  },
+  {
+    name: 'ios_app',
+    description:
+      'Controls apps on the iOS Simulator: launch, terminate or restart an app by bundle_id (com.apple.Preferences ' +
+      'is Settings), or open_url a URL or deep link. Waits until the app is frontmost and its screen has settled, ' +
+      'and returns that screen.',
+    properties: {
+      action: { type: 'string', enum: ['launch', 'terminate', 'restart', 'open_url'] },
+      bundle_id: { type: 'string' },
+      url: { type: 'string' },
+    },
+    route: i => ({
+      path: '/app',
+      query: { action: str(i.action) ?? 'launch', bundle_id: str(i.bundle_id), url: str(i.url) },
+    }),
+  },
+]
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.tool.register({
@@ -171,7 +271,8 @@ export const register: Register = on => {
         'Taps the iOS Simulator with a real touch: an element by its ref from ios_snapshot (at the center of its ' +
         'visible part), or a point in points. It reads the screen first and refuses a ref that is no longer there. ' +
         'Then it waits for the screen to settle (the framebuffer stops changing and the accessibility tree agrees ' +
-        'with itself) and returns the new screen in the ios_snapshot format, so no separate read is needed.',
+        'with itself) and returns the new screen in the ios_snapshot format, so no separate read is needed. ' +
+        'If a touch on a ref changes nothing, it presses the element through accessibility instead and says so.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -187,6 +288,14 @@ export const register: Register = on => {
       },
       isDeferred: false,
     })
+    for (const spec of INPUT_TOOLS) {
+      await $.tool.register({
+        name: spec.name,
+        description: spec.description,
+        inputSchema: { type: 'object', properties: { ...spec.properties, ...settleProperty, ...udidProperty } },
+        isDeferred: false,
+      })
+    }
     return next(e)
   })
 
@@ -232,4 +341,22 @@ export const register: Register = on => {
       return { deny: String(error instanceof Error ? error.message : error) }
     }
   }).catch(() => ({ deny: 'Snaprun failed to answer; try again.' }))
+
+  for (const spec of INPUT_TOOLS) {
+    on('tool.run', { tool: `mcp__snaprun__${spec.name}` }, async ($, e) => {
+      const input: Record<string, unknown> = e
+      const route = spec.route(input)
+      if (typeof route === 'string') return { deny: route }
+      try {
+        const { ok, text } = await callHelper($, 'POST', route.path, {
+          ...route.query,
+          udid: str(input.udid),
+          settle: input.settle === false ? '0' : undefined,
+        })
+        return ok ? { result: text } : { deny: text }
+      } catch (error) {
+        return { deny: String(error instanceof Error ? error.message : error) }
+      }
+    }).catch(() => ({ deny: 'Snaprun failed to answer; try again.' }))
+  }
 }

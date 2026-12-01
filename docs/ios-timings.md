@@ -80,9 +80,75 @@ e10 button "Language & Region" #com.apple.settings.general.languageAndRegion @16
 
 Refs are stable per element (role + label + identifier + which of its kind it is) for the helper's life, so `General` keeps its ref when the screen comes back. Containers with no label, value or identifier are left out, and so are label-less generic elements: that is what a screen leaves in the tree for ~0.7 s after a pop (a ghost `#BackButton`), after the pixels have settled. A ref the running helper never gave out is refused, because a restarted helper numbers from e1 again.
 
+## Input in Xcode 27: two transports, and who holds the simulator
+
+Measured and debugged 2026-12-01 (evening), load average 13–100.
+
+**The legacy Indigo client stops working once anything attaches through CoreDevice.** Xcode 27 adds `dtuhidd`, CoreDevice's HID daemon inside the guest. When a CoreDevice HID client attaches to a simulator (Xcode's Device Hub, the Claude app's simulator panel, AXe), the guest sets `com.apple.coredevice.dtuhidd.active` to 1 and drops touches and keys from the legacy `SimDeviceLegacyHIDClient` for the rest of that boot. Detaching the panel and rebooting did not clear it here (the app's `Claude iOS Sim` helper, which hosts FBSimulatorControl, stays attached). `xcrun simctl spawn <udid> notifyutil -g com.apple.coredevice.dtuhidd.active` shows the state. Our first simulator worked with the legacy client only because nothing had attached to it.
+
+**So the helper sends through `dtuhidd` and falls back to the legacy client.** The connection and wire format follow Meta's idb (MIT), `FBSimulatorControl/HID/`: look up `com.apple.coredevice.feature.remote.hid.digitizer` in the guest's bootstrap namespace (`SimDevice lookup:error:`), wrap the port with `xpc_endpoint_create_mach_port_4sim`, connect, mark it `xpc_connection_enable_sim2host_4sim`, and confirm a live daemon by round-tripping a barrier (a key-up of usage 0). Messages are XPC dictionaries `{messageType, isBarrier, featureIdentifier, payload}`:
+
+| Input | messageType | payload |
+|---|---|---|
+| Touch | `IndigoDigitizerEvent` | `pointOne {x, y}` normalized 0–1, `eventType` 0 start / 1 position / 2 end, `edge`, `target` 0 |
+| Key | `IndigoKeyboardButtonEvent` | `usageCode` (HID page 7), `state` 1 down / 2 up |
+| Button | `IndigoButtonEvent` | `usagePage` 0x0C, `usageCode` (home 0x40, lock/side 0x30, siri 0xCF, volume 0xE9/0xEA), `state` |
+
+AXe (GPL-3.0) does the same, so its code was not used; idb was the reference. The legacy touch target is `0x32`; `0x33` is the button target and touches sent there are ignored. Probing other targets is unsafe: `0x2` restarted the simulator's UI.
+
+If a touch on a ref still changes nothing, `ios_tap` presses the element through accessibility and says so.
+
+| Measured (dtuhidd) | ms |
+|---|---|
+| First input on a simulator (connect + liveness barrier + 200 ms device open) | 450–510 |
+| Tap (start, 30 ms rest, end) once connected | 0.1–5 |
+| Type 14 ASCII characters (15 ms per key down, 5 ms gaps) | 359 |
+| Set non-ASCII text through accessibility | 64 |
+| Scroll until "Privacy & Security" is on screen (1 step, settled) | 1749–2548 |
+| Home button, settled | 2135 |
+| Open a URL in Safari, until Safari is frontmost and settled | 72 to act, 2665 to settle |
+| Restart Settings, until frontmost and the tree is up | 1969–2362 to act, 1.9–3.1 s to settle |
+
+### Live through the loaded mod (2026-12-01, evening)
+
+All on "Snaprun test", a simulator the Claude app's panel had attached to (so the legacy input path was blocked), through the mod's tools:
+
+| Tool call | Act | Settled | Result |
+|---|---|---|---|
+| `ios_app` restart Settings | 1998 ms (frontmost after 1870) | 2004 ms | Settings root |
+| `ios_scroll` down until "Developer" | 1 step | 2193 ms in all | Developer on screen |
+| `ios_type` ref=search, "Keyboard" | tap 32 ms + type 202 ms | 2248 + 2052 ms | field holds "Keyboard" |
+| `ios_type` ref=search, "Café ☕", clear | 55 ms (accessibility) | 925 ms | field holds "Café ☕" |
+| `ios_type` key=escape | 25 ms | 2262 ms | sent; Settings search ignores Escape |
+| `ios_tap` close | 35 ms | 1570 ms | back to Settings root |
+| `ios_swipe` 201,650 → 201,350, 400 ms | 477 ms | 2373 ms | list flung ~600 pt |
+| `ios_button` home | 84 ms | 1873 ms | home screen |
+| `ios_app` open_url example.com | 1543 ms (Safari frontmost after 1468) | 2370 ms | Safari, start page still over the loading page |
+
+The blink rule ended four of these waits ("tree unchanged: a blink, not a change"). Refs are keyed by role, label and identifier across apps, so Safari's "close" button got the same ref (`e29`) as Settings' search close button.
+
+## Accessibility that doesn't answer
+
+- **Right after a simulator's first boot** reads can get no answer for several seconds; AXe warns that reading that early can break accessibility until a reboot.
+- **After an app restart** the new process can be frontmost with an empty tree (root only, no children). Seen on Settings after a forced UI restart.
+- The fix for both: open a short-lived XCTest remote automation session (`XCUIDeviceRemoteDaemonConnectionProvider connectionProviderForSimDevice:`, `XCUIDeviceRemoteAutomationSession requestSessionWithDaemonConnectionProvider:completion:`, then `loadAccessibilityWithTimeout:reply:`; ~1.1 s). The helper does this when the frontmost app does not answer, or answers with an empty tree, then reads again for up to 3 s. The reply block's argument is a BOOL, not an error object; treating it as an object crashed the helper.
+- **App launches**: for several seconds after `launch` the frontmost accessibility app can be the status bar alone. `ios_app` waits until the launched pid is frontmost (6.7 s once under heavy load, 1.8–2.8 s typically), and `open_url` until the frontmost app changes.
+
+## Typing
+
+- Keys sent with zero time between down and up were dropped on the legacy client; the helper holds each key 15 ms. Through `dtuhidd`, typing works, Command-A works (`clear`), and Return works.
+- Command-V does not paste text put on the guest pasteboard with `simctl pbcopy` (no prompt, nothing pasted), so text a US layout cannot type is set as the field's AXValue through accessibility instead. `simctl pbcopy` also needs a UTF-8 locale, or é arrives as "√©".
+
+## Settle, refined
+
+- Settle watches the LCD screen's IOSurface (screen type 0). A device lists four screens (LCD, TVOut, Wireless, Resizable); the first framebuffer found is not always the LCD.
+- A focused text field's cursor fades in about 5 frames every 0.5–0.65 s, which kept re-triggering the recheck round. A recheck that sees 6 frames or fewer and leaves the tree unchanged now ends the wait.
+- The display's damage-rectangle callback (`registerCallbackWithUUID:damageRectanglesCallback:`) fires per frame from our process but delivers empty rectangle lists, so it cannot yet tell a cursor from a screen change.
+
 ## Not done yet
 
-- Orientation: taps assume portrait points.
+- Orientation: input assumes portrait points.
 - Only display 0 (no external displays, no iPhone Duo inner screen).
-- No swipe, type or scroll yet. The same Indigo message function takes a second point and an edge, which is how swipes and edge gestures will go.
+- Edge gestures (the `edge` field) and two-finger gestures are not exposed yet.
+- Web content in Safari is not in the listing (only Safari's toolbar shows).
 - Screenshots from the same IOSurface (<1 ms per frame, as simframe reported) are possible and not wired up.

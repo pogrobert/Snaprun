@@ -48,9 +48,29 @@ final class Driver {
   func snapshot(_ udid: String?) throws -> (SBSimulator, Screen) {
     let sim = try simulator(udid)
     let t0 = nowMs()
-    let elements: [SBElement]
+    var elements: [SBElement]
     do {
       elements = try sim.snapshot()
+      if elements.count <= 1 && sim.frontmostPid() > 0 {
+        // An app is frontmost but its tree is empty: after an app restart the
+        // new process can come up without accessibility loaded. Load it
+        // through an automation session and read again.
+        if (try? sim.loadAccessibility()) != nil {
+          // The app takes a moment to answer once accessibility is loaded.
+          let until = nowMs() + 3000
+          repeat {
+            elements = try sim.snapshot()
+            if elements.count > 1 { break }
+            usleep(150_000)
+          } while nowMs() < until
+        }
+      }
+    } catch let error as NSError where error.localizedDescription.hasPrefix("No frontmost app answered") {
+      // Accessibility in the simulator stopped answering: load it again
+      // through an automation session, then read once more.
+      try sim.loadAccessibility()
+      let retry = try sim.snapshot()
+      return (sim, tables[sim.udid]!.makeScreen(retry, size: sim.screenSize, readMs: nowMs() - t0))
     } catch {
       // A rebooted simulator leaves a stale connection: reconnect once.
       sims[sim.udid] = nil
@@ -110,11 +130,23 @@ final class Driver {
       try sim.tap(at: tapAt)
     }
     let tapMs = nowMs() - t1
-    var out = "Tapped \(target) at \(Int(tapAt.x.rounded())),\(Int(tapAt.y.rounded())) (find \(Int(findMs.rounded())) ms, tap \(fmt(tapMs)) ms"
+    var out = "Tapped \(target) at \(Int(tapAt.x.rounded())),\(Int(tapAt.y.rounded())) (find \(Int(findMs.rounded())) ms, tap \(fmt(tapMs)) ms via \(sim.inputTransport ?? "?")"
 
     guard settle else { return out + ")\n" }
-    let s = try waitForSettle(sim, seedBefore: seedBefore)
+    var s = try waitForSettle(sim, seedBefore: seedBefore)
     out += ", settle \(Int(s.ms.rounded())) ms: \(s.how))\n"
+    if s.drewNothing && s.screen.signature == before.signature && !press {
+      // The touch changed nothing. Another simulator client can hold the
+      // touch input: once the Claude app's simulator panel has attached to a
+      // simulator, its touches win and ours are ignored. For a ref, press the
+      // element through accessibility instead.
+      let note = "Nothing changed on screen after the touch. If the Claude app's simulator panel has been attached to this simulator, it can hold touch input (detaching the panel and rebooting the simulator did not release it in testing)."
+      guard let item else { return out + note + "\n" + render(s.screen) }
+      let seed = sim.screenSeed()
+      try sim.press(item.element)
+      s = try waitForSettle(sim, seedBefore: seed)
+      out += note + " Pressed \(item.ref) through accessibility instead (settle \(Int(s.ms.rounded())) ms: \(s.how)).\n"
+    }
     return out + render(s.screen)
   }
 
@@ -122,6 +154,8 @@ final class Driver {
     let screen: Screen
     let ms: Double
     let how: String
+    /// No frame was drawn at all while waiting.
+    var drewNothing: Bool { how.hasPrefix("no frame drawn") && !how.contains("; then") }
   }
 
   /// Waits for the screen to settle after an input. Pixels first: the
@@ -145,11 +179,14 @@ final class Driver {
     var seed = seedBefore
     var rounds = 0
     var animated = false // some round saw a real animation (12+ frames)
+    var previous: String?  // the tree the last round settled on
     while true {
       rounds += 1
+      var roundFrames = 0
       if seed != 0 {
         let (note, frames) = waitForPixels(sim, from: &seed, start: start, firstRound: rounds == 1, animated: animated)
         notes.append(note)
+        roundFrames = frames
         if frames >= 12 { animated = true }
       } else {
         usleep(300_000)
@@ -166,6 +203,14 @@ final class Driver {
         if same { break }
       }
       notes[notes.count - 1] += ", \(reads) AX reads"
+      // A short burst that leaves the tree as it was is a blinking cursor or
+      // a spinner tick (a cursor fade is ~5 frames every ~0.5 s), not the
+      // screen still changing.
+      if rounds > 1 && roundFrames <= 6 && screen.signature == previous {
+        notes[notes.count - 1] += " (tree unchanged: a blink, not a change)"
+        return Settled(screen: screen, ms: nowMs() - start, how: notes.joined(separator: "; then "))
+      }
+      previous = screen.signature
       // Did the screen draw while we read the tree? Then it is still moving.
       let now = seed == 0 ? 0 : sim.screenSeed()
       if now == seed || nowMs() - start >= 5000 || rounds >= 4 {
