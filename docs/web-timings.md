@@ -20,6 +20,10 @@ People need their own profile and sign-ins, so the `web_*` tools and `web_do` ta
 - **Through the extension or the pane, each action is one `browser_batch` call:** the input, then a page-script call that waits in the page for quiet and reads it. Neither gives page events, so settle runs in the page: DOM and scroll quiet, finished downloads (`performance` resource entries), no finite animation. The Navigation API says when a click starts loading another document, and the mod then reads again on the new page.
 - **Extension limits:**
   - **Results are cut at 1,000 characters**, per batch item. The read stays in the page (`__snaprun.out`), and the same batch fetches it in 900-character pieces, each closed by a marker. In the mod's copy of a batch's output, items are separated by a character the extension's display doesn't show.
+  - **It withholds any result that looks like query-string or cookie data**, returning "[BLOCKED: Cookie/query string data]" in its place. A Meta Business Suite address with `?asset_id=…&business_id=…` blocked the first piece of every read there.
+    - Reads through the extension carry the address without its query (`composer?…`).
+    - A withheld piece becomes a gap: lines touching it are dropped and counted, the rest are listed.
+  - **Reads are packed as ASCII, one element per line** (`pack()` in WebScript.js), so lengths count the same on both sides, and a read cut short still yields its whole lines (marked "partial").
   - **Its tools act only in the session's own tab group.** Snaprun opens its tab there and never touches the person's other tabs.
   - **Page dialogs** (alert, confirm) can't be answered through it.
 - **Clicks through the extension and the pane are real clicks** (`isTrusted` true). They are given in the tool's screenshot coordinate frame, not page pixels:
@@ -27,6 +31,10 @@ People need their own profile and sign-ins, so the `web_*` tools and `web_do` ta
   - The pane always uses a scaled frame: 800×600 for a 1024×768 page.
   - So every click batch starts with a 0.1-scale screenshot, the frame is learned per page size, and clicks are scaled to it.
   - The first version passed page pixels to the extension. A real social-media scheduling run caught it: clicks landed 1.22× too far right and down.
+- **Before each click by ref, the element's position is read again** (scrolled into view if needed). A target that is covered or gone is refused before any mouse event. A LinkedIn dialog that moved up 16 px had made a stale click open "Save this post as a draft?".
+- **When a modal dialog is open** (`aria-modal="true"` or a modal `<dialog>`), only it is listed, with its own text. Text covered by something else is left out everywhere.
+- **Navigation runs by script** (`location.assign`, `history.back`), and the reply names the address actually loaded. A page that stayed put (an upload in progress, a "Leave site?" prompt) is reported as not navigated. The extension's own navigate is used only from browser pages such as the new-tab page, where scripts can't run. It waits for the load event, and one LinkedIn wait took 62.8 s.
+- **Every wait through the extension or the pane is capped at 8 s.** After that, the page is read as it is, with a "still loading or changing" note.
 - **Every click by ref is checked.** The page script watches where the press lands (`expect()`). If it reaches another element, the call fails with what it hit, and typing or uploading after it stops. A click into a moved element fails as "landed on html … at 633,292".
 - **A hidden pane has a 0×0 page,** and the listing says so.
 - **Measured costs from the mod, through the extension:**

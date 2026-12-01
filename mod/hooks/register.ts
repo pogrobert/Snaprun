@@ -1261,6 +1261,12 @@ type PageData = {
   ms: number
   how?: string
   extra?: string
+  /** A modal dialog is open: only it was listed. */
+  modal?: boolean
+  /** Only this much of the read arrived (characters of the total). */
+  partial?: { got: number; total: number }
+  /** Rows lost to pieces the extension withheld. */
+  withheld?: number
 }
 
 type ViaState = {
@@ -1275,6 +1281,8 @@ type ViaState = {
    * screenshot was taken in the tab, the pane always (800x600 for 1024x768).
    * Learned per page size. */
   frames: Map<string, { w: number; h: number }>
+  /** The address of the last read. */
+  url?: string
 }
 
 const viaState: Record<Via, ViaState> = {
@@ -1330,7 +1338,7 @@ function readCode(via: Via, settle: boolean, before = ''): string {
     (settle
       ? `const how = await __snaprun.settle(${WEB_QUIET_MS}, 3000); if (how === 'leaving') return ${M} + ':leaving'; `
       : `const how = ''; `) +
-    `const out = JSON.stringify(Object.assign({ how, extra }, __snaprun.snapshot(80))); ` +
+    `const out = __snaprun.pack(Object.assign({ how, extra }, __snaprun.snapshot(80))); ` +
     (via === 'chrome'
       ? `__snaprun.out = out; return ${M} + '<' + out.length + '>' + ${M}; })()`
       : `return ${M} + '<' + out + '>' + ${M}; })()`)
@@ -1358,17 +1366,63 @@ function readItems(via: Via, settle = true, before = ''): { name: string; input:
 
 type PageResult =
   | { kind: 'page'; data: PageData }
-  | { kind: 'partial'; have: string; total: number }
+  | { kind: 'partial'; parts: Map<number, string>; total: number }
   | { kind: 'none' | 'leaving' | 'error'; text: string }
 
-function parsePage(json: string): PageData | undefined {
-  for (const parse of [() => JSON.parse(json), () => JSON.parse(JSON.parse(`"${json}"`) as string)]) {
+/** Parses a packed read (WebScript.js pack()): a header line, then one row
+ * per line. A read cut short keeps its whole lines. The pane returns it as a
+ * quoted string, so escapes are undone first when needed. */
+function parsePage(packed: string, total?: number): PageData | undefined {
+  const attempt = (text: string): PageData | undefined => {
+    const lines = text.split('\n')
+    let head: PageData
     try {
-      const data = parse() as PageData
-      if (data && Array.isArray(data.rows)) return data
-    } catch {}
+      head = JSON.parse(lines[0]!) as PageData
+    } catch {
+      // A withheld header: keep the rows, with what can be said of the page.
+      if (!lines[0]!.includes('\u0000') || lines.length < 2) return undefined
+      head = { url: '(address withheld)', title: '', rows: [], above: 0, below: 0, covered: 0, frames: 0, vw: 0, vh: 0, ms: 0 }
+    }
+    if (!head || typeof head !== 'object' || !('url' in head)) return undefined
+    const rows: unknown[][] = []
+    let withheld = 0
+    for (const line of lines.slice(1)) {
+      if (line.includes('\u0000')) {
+        withheld++ // part of a piece the extension withheld
+        continue
+      }
+      try {
+        const row = JSON.parse(line) as unknown
+        if (Array.isArray(row)) rows.push(row)
+      } catch {
+        break // the cut-off last line
+      }
+    }
+    return withheld ? { ...head, rows, withheld } : { ...head, rows }
   }
-  return undefined
+  const data = attempt(packed)
+  if (data) {
+    if (total !== undefined && packed.length < total) data.partial = { got: packed.length, total }
+    return data
+  }
+  try {
+    return attempt(JSON.parse(`"${packed}"`) as string)
+  } catch {
+    return undefined
+  }
+}
+
+/** Joins the pieces of a read. A piece the extension withheld (it returned
+ * "[BLOCKED…]" in its place) becomes a gap of NULs: lines touching it are
+ * dropped, the rest parse. Pieces beyond those fetched so far: partial. */
+function assemble(total: number, parts: Map<number, string>, final = false): PageResult {
+  const count = Math.ceil(total / CHUNK)
+  const last = Math.max(-1, ...parts.keys())
+  if (last < count - 1 && !final) return { kind: 'partial', parts, total }
+  let text = ''
+  for (let k = 0; k < count; k++) text += parts.get(k) ?? '\u0000'.repeat(Math.min(CHUNK, total - k * CHUNK))
+  const data = parsePage(text.slice(0, total))
+  return data ? { kind: 'page', data } : { kind: 'error', text: `unreadable page data (${parts.size} of ${count} pieces)` }
 }
 
 function chunksIn(text: string): Map<number, string> {
@@ -1382,23 +1436,7 @@ function pageResult(via: Via, text: string): PageResult {
   const end = start >= 0 ? text.indexOf('>SNAPRUN', start) : -1
   if (start >= 0 && end > start) {
     const inner = text.slice(start + 'SNAPRUN<'.length, end)
-    if (via === 'chrome' && /^\d+$/.test(inner)) {
-      const total = Number(inner)
-      const parts = chunksIn(text)
-      let have = ''
-      for (let k = 0; parts.has(k); k++) have += parts.get(k)
-      if (have.length < total) return { kind: 'partial', have, total }
-      const data = parsePage(have.slice(0, total))
-      if (data) return { kind: 'page', data }
-      let why = ''
-      try {
-        JSON.parse(have.slice(0, total))
-      } catch (e) {
-        const at = Number(/position (\d+)/.exec(String(e))?.[1] ?? 0)
-        why = `${String(e).slice(0, 120)}; got ${have.length} of ${total}; near: ${JSON.stringify(have.slice(Math.max(0, at - 60), at + 60))}; pieces ${[...parts.keys()].join(',')}`
-      }
-      return { kind: 'error', text: `unreadable page data: ${why}` }
-    }
+    if (via === 'chrome' && /^\d+$/.test(inner)) return assemble(Number(inner), chunksIn(text))
     const data = parsePage(inner)
     if (data) return { kind: 'page', data }
   }
@@ -1475,6 +1513,7 @@ function shortUrl(url: string): string {
 function viaListing(via: Via, d: PageData): string {
   const s = viaState[via]
   s.vw = d.vw
+  s.url = d.url
   s.vh = d.vh
   const seen = new Map<string, number>()
   s.rows = d.rows.map(r => {
@@ -1506,24 +1545,34 @@ function viaListing(via: Via, d: PageData): string {
   if (d.covered) more.push(`${d.covered} covered by something on top`)
   if (d.frames) more.push(`${d.frames} cross-origin frame${d.frames === 1 ? '' : 's'} not listed`)
   if (more.length) lines.push(`(${more.join(', ')})`)
+  if (d.modal) lines.push('(a dialog is open: only it is listed)')
+  if (d.partial) lines.push(`(partial read: ${d.partial.got} of ${d.partial.total} characters arrived; elements after the last line are missing)`)
+  if (d.withheld) lines.push(`(${d.withheld} line${d.withheld === 1 ? '' : 's'} withheld by Claude in Chrome: it blocks text that looks like query or cookie data)`)
   if (d.vw === 0) lines.push('(the page has no size: the browser pane is hidden; show it, or use browser "own")')
   return lines.join('\n') + '\n'
 }
 
 /** Reads the page, after `first` (a batch's output ending with a read) when given,
- * installing the page script on a new page and waiting out navigations. */
+ * installing the page script on a new page and waiting out navigations, for
+ * at most `capMs`. A page still loading at the cap is read as it is, with a
+ * note; a read the extension cuts short is returned as far as it arrived. */
 async function viaRead(
   $: EngineInterface,
   via: Via,
   settle: boolean,
   first?: string,
+  capMs = 8000,
 ): Promise<{ ok: boolean; text: string; data?: PageData }> {
   const transient = /context|navigat|detached|frame|destroyed|not defined|__snaprun/i
   await getPageScript($)
   let out = first
   let last = ''
-  const deadline = Date.now() + 15000
-  while (Date.now() < deadline) {
+  const started = Date.now()
+  const page = (data: PageData, note = '') => {
+    if (note) data.how = data.how ? `${data.how}; ${note}` : note
+    return { ok: true, text: viaListing(via, data), data }
+  }
+  while (Date.now() - started < capMs) {
     if (out === undefined) {
       const r = await viaBatch($, via, readItems(via, settle))
       if (!r.ok && !transient.test(r.text)) return { ok: false, text: toolText(r.text) }
@@ -1531,24 +1580,20 @@ async function viaRead(
     }
     let result = pageResult(via, out)
     out = undefined
-    // A page longer than one batch's pieces: fetch the rest.
+    // A page longer than one batch's pieces: fetch the rest; keep what arrived if it stops.
     while (result.kind === 'partial') {
-      const { have: had, total } = result
-      const from = Math.floor(had.length / CHUNK)
-      const more = await viaBatch($, via, Array.from({ length: CHUNKS }, (_, i) => chunkItem(from + i)))
-      const parts = chunksIn(more.text)
-      let have = had
-      for (let k = from; parts.has(k); k++) have += parts.get(k)
-      if (have.length === had.length) {
-        result = { kind: 'error', text: 'the page data stopped arriving' }
-      } else if (have.length < total) {
-        result = { kind: 'partial', have, total }
+      const { parts, total } = result
+      const from = Math.max(-1, ...parts.keys()) + 1
+      const more = chunksIn((await viaBatch($, via, Array.from({ length: CHUNKS }, (_, i) => chunkItem(from + i)))).text)
+      for (const [k, v] of more) parts.set(k, v)
+      if (Math.max(-1, ...parts.keys()) + 1 === from) {
+        // Nothing more arrives (withheld to the end): keep the whole lines that did.
+        result = assemble(total, parts, true)
       } else {
-        const data = parsePage(have.slice(0, total))
-        result = data ? { kind: 'page', data } : { kind: 'error', text: 'unreadable page data' }
+        result = assemble(total, parts)
       }
     }
-    if (result.kind === 'page') return { ok: true, text: viaListing(via, result.data), data: result.data }
+    if (result.kind === 'page') return page(result.data)
     if (result.kind === 'none') {
       const script = await getPageScript($)
       const items = readItems(via, true)
@@ -1567,23 +1612,17 @@ async function viaRead(
     settle = true
     await $.clock.sleep(150)
   }
-  return { ok: false, text: `The page did not finish loading: ${toolText(last).slice(0, 300)}` }
+  // The cap: read the page as it is now, without waiting.
+  const now = await viaBatch($, via, readItems(via, false))
+  const result = pageResult(via, now.text)
+  if (result.kind === 'page') return page(result.data, `still loading or changing after ${Math.round(capMs / 1000)} s`)
+  return { ok: false, text: `The page did not finish loading within ${Math.round(capMs / 1000)} s: ${toolText(last || now.text).slice(0, 300)}` }
 }
 
 function viaRow(via: Via, ref: string | undefined): WebRow | string {
   if (!ref) return 'Give ref (from web_snapshot).'
   const row = viaState[via].rows.find(r => r.ref === ref)
   return row ?? `${ref} is not on the page as last read. Read it with web_snapshot.`
-}
-
-/** The center of a row's visible part, in page (CSS) pixels. */
-function viaPoint(via: Via, row: WebRow): [number, number] {
-  const s = viaState[via]
-  const l = Math.max(row.x, 0)
-  const r = Math.min(row.x + row.w, s.vw || row.x + row.w)
-  const t = Math.max(row.y, 0)
-  const b = Math.min(row.y + row.h, s.vh || row.y + row.h)
-  return [Math.round((l + r) / 2), Math.round((t + b) / 2)]
 }
 
 const VIA_KEYS: Record<string, string> = {
@@ -1618,7 +1657,7 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
     if (!r.ok) return r
     // The click reached something other than its target: say so, as an error.
     if (r.data?.extra?.startsWith('MISSED')) {
-      return { ok: false, text: `${what}: the click ${r.data.extra.slice(8)}, not the target. Nothing else was done.\n${r.text}` }
+      return { ok: false, text: `${what}: the click ${r.data.extra.slice(8)}, not the target. Whatever is there may have reacted; check the page below.\n${r.text}` }
     }
     const how = r.data?.how ? `: ${r.data.how}` : ''
     const extra = r.data?.extra ? `; ${r.data.extra}` : ''
@@ -1646,6 +1685,25 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
       action_summary: `Clicks ${what}`,
     },
   })
+  // Right before a click on a row: its position now (scrolled into view if
+  // needed), and nothing on top of it; a stale or covered target is refused
+  // before any mouse event.
+  const freshPoint = async (ref: string, row: WebRow): Promise<[number, number] | string> => {
+    const r = await viaJs($, via, `JSON.stringify(window.__snaprun ? __snaprun.point(${row.index}) : { error: 'gone' })`)
+    let p: { x?: number; y?: number; error?: string; by?: string } = {}
+    try {
+      const raw = toolText(r.text)
+      const v = JSON.parse(raw) as unknown
+      p = (typeof v === 'string' ? JSON.parse(v) : v) as typeof p
+    } catch {
+      return `Could not place ${ref} on the page: ${toolText(r.text).slice(0, 200)}`
+    }
+    if (p.error === 'covered') return `${ref} is covered by ${p.by ?? 'something'} on top: nothing was clicked. Close that first, or read the page again.`
+    if (p.error) return `${ref} is ${p.error === 'gone' ? 'no longer on the page' : 'off screen'}: nothing was clicked. Read the page again.`
+    if (typeof p.x !== 'number' || typeof p.y !== 'number') return `Could not place ${ref} on the page.`
+    // The page may have scrolled it into view: the frame size is unchanged, the read is stale.
+    return [p.x, p.y]
+  }
   // Before a click on element i: watch where the press lands (WebScript.js expect()).
   const expect = (index: number) => js(`(window.__snaprun && __snaprun.expect) ? __snaprun.expect(${index}) : 'none'`)
   const hitCheck = `if (__snaprun.hit && __snaprun.hit !== 'ok' && __snaprun.hit !== 'none') extra = 'MISSED: landed on ' + __snaprun.hit;`
@@ -1678,7 +1736,9 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
         if (typeof row === 'string') return { ok: false, text: row }
         if (row.role === 'popup')
           return { ok: false, text: `${q.ref} is a dropdown: choose an option with web_type, ref ${q.ref} and the option's text.` }
-        ;[x, y] = viaPoint(via, row)
+        const at = await freshPoint(q.ref, row)
+        if (typeof at === 'string') return { ok: false, text: at }
+        ;[x, y] = at
         what = `${q.ref} ${row.role} "${clipText(row.name, 60)}"`
       } else if (q.x && q.y) {
         x = Number(q.x)
@@ -1705,8 +1765,10 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
           return finish(`Chose "${shown}" in ${q.ref}`, await batch([...readItems(via, true, before)]))
         }
         if (!row.states.split(' ').includes('focused')) {
+          const at = await freshPoint(q.ref, row)
+          if (typeof at === 'string') return { ok: false, text: at }
           items.push(expect(row.index))
-          items.push(click(...viaPoint(via, row), `the ${row.role} "${clipText(row.name, 40)}"`))
+          items.push(click(...at, `the ${row.role} "${clipText(row.name, 40)}"`))
           // A click that landed elsewhere must not type there: stop the batch.
           items.push(js(`if (__snaprun.hit && __snaprun.hit !== 'ok' && __snaprun.hit !== 'none') throw new Error('MISSED: the click landed on ' + __snaprun.hit); 1`))
         }
@@ -1742,9 +1804,32 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
     case '/web/navigate': {
       const action = q.action
       if (action === 'reload') return finish('Reloaded', await batch([js('location.reload(); 1'), ...readItems(via)]))
-      const url = action === 'back' || action === 'forward' ? action : q.url
-      if (!url) return { ok: false, text: 'Give url, or action back, forward or reload.' }
-      return finish(action ? `Went ${action}` : `Opened ${url}`, await batch([{ name: 'navigate', input: { url } }, ...readItems(via)]))
+      // By script, not the tool's navigate: that one waits for the load event,
+      // which a page that keeps loading (or refuses to leave) may never send.
+      const before = viaState[via].url
+      let target: string | undefined
+      let code: string
+      if (action === 'back' || action === 'forward') code = `history.${action}(); 1`
+      else {
+        if (!q.url) return { ok: false, text: 'Give url, or action back, forward or reload.' }
+        target = /^[a-z][a-z0-9+.-]*:/i.test(q.url) ? q.url : `${/^(localhost|127\.0\.0\.1)/.test(q.url) ? 'http' : 'https'}://${q.url}`
+        code = `location.assign(${JSON.stringify(target)}); 1`
+      }
+      // A browser page (the new-tab page) runs no scripts: use the tool's navigate there.
+      const scriptable = !!before && !/^(chrome|about|edge|chrome-extension|devtools):/i.test(before)
+      const step = scriptable ? js(code) : { name: 'navigate', input: { url: target ?? action! } }
+      let r = await finish(action ? `Went ${action}` : `Asked to open ${target}`, await batch([step, ...readItems(via)]))
+      if (!r.ok && /not allowed on chrome|Navigate to a regular web page/i.test(r.text))
+        r = await finish(action ? `Went ${action}` : `Asked to open ${target}`, await batch([{ name: 'navigate', input: { url: target ?? action! } }, ...readItems(via)]))
+      // Say where the tab really is: a page can stay put (an upload in progress, a "Leave site?" prompt).
+      const now = viaState[via].url
+      const bare = (u: string) => u.replace(/[?#].*$/, '').replace(/\/$/, '')
+      const same = (a?: string, b?: string) => !!a && !!b && bare(a) === bare(b)
+      if (!r.ok || !now) return r
+      if (scriptable && before && same(now, before) && !same(now, target))
+        return { ok: false, text: `The page did not navigate: still on ${now}${target ? ` (asked for ${target})` : ''}. It may be busy (an upload) or asking to confirm leaving.\n${r.text.split('\n').slice(1).join('\n')}` }
+      const where = target && !same(now, target) ? ` (now at ${now}, not exactly the address asked)` : ` (now at ${now})`
+      return { ok: true, text: r.text.replace(/^[^\n]*/, line => line.replace(/^(Asked to open \S+|Went \w+)/, m => `${m}${where}`)) }
     }
     case '/web/tabs': {
       const s = viaState[via]
@@ -1811,8 +1896,10 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
               `window.__snaprunArmed = true; } window.__snaprunCatch = true; return 'armed'; })()`,
           ),
         )
+        const at = await freshPoint(q.ref, row)
+        if (typeof at === 'string') return { ok: false, text: at }
         items.push(expect(row.index))
-        items.push(click(...viaPoint(via, row), `the ${row.role} "${clipText(row.name, 40)}"`))
+        items.push(click(...at, `the ${row.role} "${clipText(row.name, 40)}"`))
         items.push(js(`await new Promise(r => setTimeout(r, 400)); window.__snaprunCatch = false; if (__snaprun.hit && __snaprun.hit !== 'ok' && __snaprun.hit !== 'none') throw new Error('MISSED: the click landed on ' + __snaprun.hit); document.querySelector('input[aria-label="snaprun-upload"]') ? 'caught' : 'none'`))
         how = ` through ${q.ref}`
       } else {

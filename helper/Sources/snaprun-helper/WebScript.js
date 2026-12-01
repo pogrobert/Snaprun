@@ -11,10 +11,11 @@
 // (aria-labelledby, aria-label, <label>, alt, text, title, placeholder).
 (() => {
   // Bump with every change: a page holding an older copy gets this one.
-  const VERSION = 5;
+  const VERSION = 8;
   if (window.__snaprun && window.__snaprun.version === VERSION) return;
   const S = (window.__snaprun = { version: VERSION, els: [], last: performance.now() });
-  const flat = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  // Whitespace collapsed; zero-width characters (Meta names icon buttons "\u200b") dropped.
+  const flat = (s) => (s || '').replace(/[\u200b-\u200d\u2060\ufeff]/g, '').replace(/\s+/g, ' ').trim();
   const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
   const mark = () => { S.last = performance.now(); };
   new MutationObserver(mark).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
@@ -200,7 +201,8 @@
       if (role !== 'heading' && role !== 'dialog' && role !== 'alert' && coverOf(el, part, box)) { covered++; hidden.add(el); return; }
       const name = cut(nameOf(el, role), 160);
       if (!name && (role === 'link' || role === 'heading' || role === 'alert')) return;
-      listed.add(el);
+      // A dialog's own text is listed under it (its name is only its heading).
+      if (role !== 'dialog') listed.add(el);
       S.els.push(el);
       rows.push([S.els.length - 1, role, name, cut(flat(valueOf(el, role)), 200), idOf(el),
         Math.round(r.left + box.x), Math.round(r.top + box.y), Math.round(r.width), Math.round(r.height),
@@ -225,7 +227,20 @@
         }
       }
     };
-    walk(document, boxFor(document));
+    // A modal dialog open: list only it (the page behind is inert to a person too).
+    let modal = null;
+    for (const el of document.querySelectorAll('[aria-modal="true"],dialog[open]')) {
+      if (el.tagName === 'DIALOG' && !el.matches(':modal')) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width * r.height < 400 || !el.checkVisibility({ visibilityProperty: true })) continue;
+      modal = el; // the last one in document order is usually on top
+    }
+    if (modal) {
+      consider(modal, 'dialog', boxFor(document));
+      walk(modal, boxFor(document));
+    } else {
+      walk(document, boxFor(document));
+    }
 
     // Clickable elements with no role (a div with a click handler): on screen,
     // with a pointer cursor its parent doesn't have, and nothing listed inside.
@@ -285,6 +300,10 @@
       const name = cut(flat(parts.join(' ')), 160);
       if (name.length < 2 || !/[\p{L}\p{N}]/u.test(name)) continue;
       const r = b.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) continue; // screen-reader-only text
+      // Text under something else (a dialog, a banner) is not what a person sees.
+      const part = visiblePart(r, box);
+      if (!part || coverOf(b, part, box)) continue;
       S.els.push(b);
       texts++;
       rows.push([S.els.length - 1, 'text', name, '', '', Math.round(r.left + box.x), Math.round(Math.max(r.top + box.y, box.clip.t)),
@@ -292,8 +311,20 @@
     }
     rows.sort((a, b) => (Math.abs(a[6] - b[6]) < 4 ? a[5] - b[5] : a[6] - b[6]));
     const de = document.documentElement;
-    return { url: location.href, title: document.title, rows, above, below, covered, frames, vw, vh,
+    return { url: location.href, title: document.title, rows, above, below, covered, frames, vw, vh, modal: !!modal,
       scrollY: Math.round(scrollY), scrollH: Math.round(de.scrollHeight), ms: performance.now() - t0 };
+  };
+
+  // A read packed for a channel that may cut it short: ASCII only (other
+  // characters escaped, so lengths count the same everywhere), a header line,
+  // then one line per row, so a cut-off read still yields every whole line.
+  // The address goes without its query string: the extension withholds
+  // results that carry query or cookie data.
+  S.pack = (data) => {
+    const { rows, ...head } = data;
+    if (head.url && head.url.includes('?')) head.url = head.url.split('?')[0] + '?…';
+    const text = JSON.stringify(head) + '\n' + rows.map((r) => JSON.stringify(r)).join('\n');
+    return text.replace(/[\u007f-\uffff]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
   };
 
   // Brings element i into view and returns the point to click, or why not.
