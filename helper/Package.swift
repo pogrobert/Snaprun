@@ -17,8 +17,13 @@ let package = Package(
     ),
     .executableTarget(
       name: "snaprun-helper",
-      dependencies: ["SimBridge"]
+      dependencies: ["SimBridge"],
+      plugins: ["EmbedJS"]
     ),
+    // Page scripts (WebScript.js) are real JS files; this plugin turns each
+    // into a Swift string at build time, so the helper stays one binary.
+    .executableTarget(name: "embed-js"),
+    .plugin(name: "EmbedJS", capability: .buildTool(), dependencies: ["embed-js"]),
   ],
   swiftLanguageModes: [.v5]
 )

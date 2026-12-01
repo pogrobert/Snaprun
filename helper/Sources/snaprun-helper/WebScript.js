@@ -1,0 +1,409 @@
+// The script Snaprun installs in its own isolated JS world on each page.
+// The page can't see or change it: the world shares the DOM, not globals.
+// The build turns this file into the Swift constant `webScript`
+// (Plugins/EmbedJS), so the helper stays one binary.
+//
+// snapshot() lists what a person can act on (links, buttons, fields,
+// controls), headings, dialogs and alerts, and the visible text blocks, each
+// on screen and not covered by something else. It returns compact rows the
+// helper turns into the listing: [index, role, name, value, id, x, y, w, h, states].
+// Names follow the accessible-name rules that matter in practice
+// (aria-labelledby, aria-label, <label>, alt, text, title, placeholder).
+(() => {
+  // Bump with every change: a page holding an older copy gets this one.
+  const VERSION = 3;
+  if (window.__snaprun && window.__snaprun.version === VERSION) return;
+  const S = (window.__snaprun = { version: VERSION, els: [], last: performance.now() });
+  const flat = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
+  const mark = () => { S.last = performance.now(); };
+  new MutationObserver(mark).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  addEventListener('scroll', mark, { capture: true, passive: true });
+  // A navigation to another document is starting: through a browser that
+  // gives no page events (the extension, the pane), settle() says so instead
+  // of reading the old page.
+  if (window.navigation) {
+    navigation.addEventListener('navigate', (e) => {
+      if (e.destination && e.destination.sameDocument === false) S.leaving = performance.now();
+      mark();
+    });
+  }
+  let resources = 0;
+
+  const INPUT = { checkbox: 'checkbox', radio: 'radio', submit: 'button', button: 'button', reset: 'button',
+    image: 'button', file: 'button', color: 'button', search: 'search', password: 'secure', range: 'slider' };
+  const ARIA = { button: 'button', link: 'link', checkbox: 'checkbox', radio: 'radio', switch: 'switch', tab: 'tab',
+    menuitem: 'menuitem', menuitemcheckbox: 'checkbox', menuitemradio: 'radio', option: 'option', combobox: 'popup',
+    textbox: 'field', searchbox: 'search', slider: 'slider', spinbutton: 'stepper', treeitem: 'cell', heading: 'heading',
+    dialog: 'dialog', alertdialog: 'dialog', alert: 'alert', status: 'alert', presentation: null, none: null };
+  const EDITABLE = new Set(['', 'true', 'plaintext-only']);
+  const ACTIVE = 'a[href],button,input,select,textarea,[role=button],[role=link],[role=checkbox],[role=tab],[role=menuitem],[role=option]';
+
+  const roleOf = (el) => {
+    const t = el.tagName;
+    const aria = (el.getAttribute('role') || '').trim().split(/\s+/)[0];
+    if (t === 'INPUT') {
+      const ty = (el.type || 'text').toLowerCase();
+      if (ty === 'hidden') return null;
+      if (aria === 'switch') return 'switch';
+      return INPUT[ty] || 'field';
+    }
+    if (t === 'TEXTAREA') return 'textarea';
+    if (t === 'SELECT') return 'popup';
+    if (EDITABLE.has(el.getAttribute('contenteditable')) && !(el.parentElement && el.parentElement.isContentEditable)) return 'textarea';
+    if (aria && aria in ARIA) return ARIA[aria];
+    if (t === 'A' && el.hasAttribute('href')) return 'link';
+    if (t === 'BUTTON' || t === 'SUMMARY') return 'button';
+    if (/^H[1-6]$/.test(t)) return 'heading';
+    if (t === 'DIALOG' && el.open) return 'dialog';
+    if (el.hasAttribute('tabindex') && el.tabIndex >= 0 && t !== 'BODY' && t !== 'HTML') return 'button?';
+    return undefined;
+  };
+
+  const byIds = (el, ids) => flat(ids.split(/\s+/).map((id) => {
+    const n = (el.getRootNode().getElementById ? el.getRootNode().getElementById(id) : null) || document.getElementById(id);
+    return n ? n.innerText || n.textContent : '';
+  }).join(' '));
+
+  const nameOf = (el, role) => {
+    const by = el.getAttribute('aria-labelledby');
+    if (by) { const s = byIds(el, by); if (s) return s; }
+    const al = flat(el.getAttribute('aria-label'));
+    if (al) return al;
+    const t = el.tagName;
+    if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT') {
+      if (t === 'INPUT' && ['submit', 'button', 'reset'].includes(el.type)) return flat(el.value) || (el.type === 'submit' ? 'Submit' : el.type === 'reset' ? 'Reset' : '');
+      if (t === 'INPUT' && el.type === 'image') return flat(el.alt || el.value);
+      const labels = el.labels ? [...el.labels].map((l) => {
+        // A label's text without the control's own text (a select's options).
+        const c = l.cloneNode(true);
+        c.querySelectorAll('select,textarea,option').forEach((x) => x.remove());
+        return c.textContent;
+      }).join(' ') : '';
+      return flat(labels) || flat(el.placeholder) || flat(el.getAttribute('aria-placeholder')) || flat(el.title);
+    }
+    if (t === 'IMG') return flat(el.alt || el.title);
+    if (role === 'textarea') return flat(el.getAttribute('aria-placeholder') || el.getAttribute('data-placeholder') || el.title);
+    if (role === 'dialog' || role === 'alert') {
+      const h = el.querySelector('h1,h2,h3,h4,[role=heading]');
+      if (role === 'dialog' && h) return flat(h.innerText);
+      return cut(flat(el.innerText), 160);
+    }
+    const inner = flat(el.innerText);
+    if (inner) return cut(inner, 100);
+    const icon = el.querySelector('img[alt],[aria-label],svg title');
+    if (icon) return flat(icon.getAttribute('alt') || icon.getAttribute('aria-label') || icon.textContent);
+    return flat(el.title || el.getAttribute('data-tooltip') || el.getAttribute('data-tip'));
+  };
+
+  const valueOf = (el, role) => {
+    const t = el.tagName;
+    if (role === 'secure') return el.value ? '•'.repeat(Math.min(el.value.length, 8)) : '';
+    if (t === 'SELECT') return flat(el.selectedOptions && el.selectedOptions[0] ? el.selectedOptions[0].text : '');
+    if (t === 'INPUT' && el.type === 'file') return el.files && el.files.length ? [...el.files].map((f) => f.name).join(', ') : '';
+    if ((t === 'INPUT' && !['checkbox', 'radio', 'submit', 'button', 'reset', 'image'].includes(el.type)) || t === 'TEXTAREA') return el.value;
+    if (role === 'textarea') return cut(flat(el.innerText), 200);
+    return el.getAttribute('aria-valuetext') || el.getAttribute('aria-valuenow') || '';
+  };
+
+  const idOf = (el) => {
+    const id = el.id;
+    if (id && /^[A-Za-z][\w-]{0,39}$/.test(id) && !/\d{4,}/.test(id)) return id;
+    return el.getAttribute('data-testid') || el.getAttribute('data-test') || el.getAttribute('data-qa') || el.getAttribute('name') || '';
+  };
+
+  const deepActive = () => {
+    let a = document.activeElement;
+    while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+    return a;
+  };
+
+  const statesOf = (el, role, focused) => {
+    const s = [];
+    const a = (k) => el.getAttribute(k);
+    if (el.disabled || a('aria-disabled') === 'true') s.push('disabled');
+    if (el.checked === true || a('aria-checked') === 'true') s.push('checked');
+    else if (a('aria-checked') === 'mixed' || el.indeterminate) s.push('mixed');
+    else if (role === 'checkbox' || role === 'switch' || role === 'radio') s.push('unchecked');
+    if (a('aria-selected') === 'true' || a('aria-pressed') === 'true' || (a('aria-current') && a('aria-current') !== 'false')) s.push('selected');
+    if (a('aria-expanded') === 'true' || (el.tagName === 'SUMMARY' && el.parentElement && el.parentElement.open)) s.push('expanded');
+    else if (a('aria-expanded') === 'false' || el.tagName === 'SUMMARY') s.push('collapsed');
+    if (el.required || a('aria-required') === 'true') s.push('required');
+    if (el.readOnly || a('aria-readonly') === 'true') s.push('readonly');
+    if (el === focused) s.push('focused');
+    return s.join(' ');
+  };
+
+  // Where a frame's content sits in the top page: its box, less borders and padding.
+  const frameBox = (doc) => {
+    let x = 0, y = 0, clip = { l: 0, t: 0, r: innerWidth, b: innerHeight };
+    let w = doc.defaultView;
+    while (w && w.frameElement) {
+      const f = w.frameElement;
+      const r = f.getBoundingClientRect();
+      const cs = w.parent.getComputedStyle(f);
+      const ox = r.left + f.clientLeft + parseFloat(cs.paddingLeft), oy = r.top + f.clientTop + parseFloat(cs.paddingTop);
+      x += ox; y += oy;
+      clip = { l: Math.max(0, ox), t: Math.max(0, oy), r: Math.min(innerWidth, ox + f.clientWidth), b: Math.min(innerHeight, oy + f.clientHeight) };
+      w = w.parent;
+    }
+    return { x, y, clip };
+  };
+
+  // The part of a rect inside the viewport (and its frame), or null.
+  const visiblePart = (r, box) => {
+    const l = Math.max(r.left + box.x, box.clip.l), t = Math.max(r.top + box.y, box.clip.t);
+    const rr = Math.min(r.right + box.x, box.clip.r), b = Math.min(r.bottom + box.y, box.clip.b);
+    return rr - l >= 1 && b - t >= 1 ? { l, t, r: rr, b } : null;
+  };
+
+  // Whether a click at the element's visible center reaches it, or what covers it.
+  const coverOf = (el, part, box) => {
+    const root = el.getRootNode();
+    const cx = (part.l + part.r) / 2 - box.x, cy = (part.t + part.b) / 2 - box.y;
+    const hit = (root.elementFromPoint ? root : el.ownerDocument).elementFromPoint(cx, cy);
+    if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return null;
+    if (el.labels && [...el.labels].some((l) => l.contains(hit))) return null;
+    const lab = hit.closest && hit.closest('label');
+    if (lab && lab.control === el) return null;
+    return hit;
+  };
+
+  S.snapshot = (maxText) => {
+    const t0 = performance.now();
+    S.els = [];
+    const rows = [];
+    const listed = new Set();
+    const hidden = new Set(); // covered by something on top: their text isn't shown either
+    let above = 0, below = 0, covered = 0, frames = 0;
+    const focused = deepActive();
+    const vw = innerWidth, vh = innerHeight;
+    const roots = [];
+    const boxes = new Map();
+    const boxFor = (doc) => { let b = boxes.get(doc); if (!b) { b = frameBox(doc); boxes.set(doc, b); } return b; };
+
+    const consider = (el, role, box) => {
+      if (role === 'button?') {
+        role = 'button';
+        const r = el.getBoundingClientRect();
+        if (r.width * r.height > vw * vh * 0.25) return;
+      }
+      if (!el.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true })) return;
+      const r = el.getBoundingClientRect();
+      if (r.width * r.height < 4 && el !== focused) return;
+      const part = visiblePart(r, box);
+      if (!part) {
+        if (role === 'text') return;
+        if (r.bottom + box.y <= 0) above++; else below++;
+        return;
+      }
+      if (role !== 'heading' && role !== 'dialog' && role !== 'alert' && coverOf(el, part, box)) { covered++; hidden.add(el); return; }
+      const name = cut(nameOf(el, role), 160);
+      if (!name && (role === 'link' || role === 'heading' || role === 'alert')) return;
+      listed.add(el);
+      S.els.push(el);
+      rows.push([S.els.length - 1, role, name, cut(flat(valueOf(el, role)), 200), idOf(el),
+        Math.round(r.left + box.x), Math.round(r.top + box.y), Math.round(r.width), Math.round(r.height),
+        statesOf(el, role, focused)]);
+    };
+
+    // Elements a person can act on, in document order, through open shadow
+    // roots and same-origin frames.
+    const pointerish = [];
+    const walk = (root, box) => {
+      roots.push([root, box]);
+      for (const el of root.querySelectorAll('*')) {
+        const role = roleOf(el);
+        if (role) consider(el, role, box);
+        else if (role === undefined && !el.closest('svg') && el.tagName !== 'LABEL' && el.tagName !== 'BODY' && el.tagName !== 'HTML') pointerish.push([el, box]);
+        if (el.shadowRoot) walk(el.shadowRoot, box);
+        if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+          let doc = null;
+          try { doc = el.contentDocument; } catch (e) {}
+          if (doc && doc.documentElement) walk(doc, boxFor(doc));
+          else frames++;
+        }
+      }
+    };
+    walk(document, boxFor(document));
+
+    // Clickable elements with no role (a div with a click handler): on screen,
+    // with a pointer cursor its parent doesn't have, and nothing listed inside.
+    for (const [el, box] of pointerish) {
+      const r = el.getBoundingClientRect();
+      if (!visiblePart(r, box) || r.width * r.height > vw * vh * 0.25) continue;
+      const cs = getComputedStyle(el);
+      if (cs.cursor !== 'pointer') continue;
+      const p = el.parentElement;
+      if (p && getComputedStyle(p).cursor === 'pointer') continue;
+      if (el.querySelector(ACTIVE) || el.closest(ACTIVE)) continue;
+      consider(el, 'button', box);
+    }
+
+    // Visible text: each block's own text (its inline descendants), unless it
+    // sits inside something already listed.
+    const inListed = new Map();
+    const insideListed = (el) => {
+      if (!el) return false;
+      if (inListed.has(el)) return inListed.get(el);
+      // A label's text is already the name of the field it labels.
+      const v = listed.has(el) || hidden.has(el) || (el.tagName === 'LABEL' && !!el.control && listed.has(el.control)) || insideListed(el.parentElement || (el.parentNode && el.parentNode.host) || null);
+      inListed.set(el, v);
+      return v;
+    };
+    const blockCache = new Map();
+    const isBlock = (el) => {
+      let v = blockCache.get(el);
+      if (v === undefined) { const d = getComputedStyle(el).display; v = d !== 'inline' && d !== 'contents'; blockCache.set(el, v); }
+      return v;
+    };
+    const shown = new Map();
+    const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'OPTION', 'TITLE']);
+    const blocks = new Map();
+    for (const [root, box] of roots) {
+      const tw = (root.ownerDocument || root).createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+        if (!/\S/.test(n.data)) continue;
+        const p = n.parentElement;
+        if (!p || SKIP.has(p.tagName)) continue;
+        let vis = shown.get(p);
+        if (vis === undefined) {
+          vis = !!visiblePart(p.getBoundingClientRect(), box) && p.checkVisibility({ visibilityProperty: true });
+          shown.set(p, vis);
+        }
+        if (!vis || insideListed(p)) continue;
+        let b = p;
+        while (b && !isBlock(b) && b.parentElement) b = b.parentElement;
+        let list = blocks.get(b);
+        if (!list) { list = [box]; blocks.set(b, list); }
+        list.push(n.data);
+      }
+    }
+    let texts = 0;
+    for (const [b, [box, ...parts]] of blocks) {
+      if (texts >= maxText) break;
+      const name = cut(flat(parts.join(' ')), 160);
+      if (name.length < 2 || !/[\p{L}\p{N}]/u.test(name)) continue;
+      const r = b.getBoundingClientRect();
+      S.els.push(b);
+      texts++;
+      rows.push([S.els.length - 1, 'text', name, '', '', Math.round(r.left + box.x), Math.round(Math.max(r.top + box.y, box.clip.t)),
+        Math.round(r.width), Math.round(r.height), '']);
+    }
+    rows.sort((a, b) => (Math.abs(a[6] - b[6]) < 4 ? a[5] - b[5] : a[6] - b[6]));
+    const de = document.documentElement;
+    return { url: location.href, title: document.title, rows, above, below, covered, frames, vw, vh,
+      scrollY: Math.round(scrollY), scrollH: Math.round(de.scrollHeight), ms: performance.now() - t0 };
+  };
+
+  // Brings element i into view and returns the point to click, or why not.
+  S.point = (i) => {
+    const el = S.els[i];
+    if (!el || !el.isConnected) return { error: 'gone' };
+    const doc = el.ownerDocument;
+    let box = frameBox(doc);
+    let r = el.getBoundingClientRect();
+    let part = visiblePart(r, box);
+    if (!part || part.r - part.l < Math.min(r.width, 4) || part.b - part.t < Math.min(r.height, 4)) {
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      box = frameBox(doc);
+      r = el.getBoundingClientRect();
+      part = visiblePart(r, box);
+      if (!part) return { error: 'offscreen' };
+    }
+    const hit = coverOf(el, part, box);
+    if (hit) {
+      const what = (hit.tagName || '').toLowerCase() + (hit.id ? '#' + hit.id : '') + (flat(hit.innerText) ? ' "' + cut(flat(hit.innerText), 60) + '"' : '');
+      return { error: 'covered', by: what };
+    }
+    return { x: (part.l + part.r) / 2, y: (part.t + part.b) / 2, tag: el.tagName };
+  };
+
+  // Focuses field i, selecting its text to replace it or putting the caret at the end.
+  S.focus = (i, clear) => {
+    const el = S.els[i];
+    if (!el || !el.isConnected) return 'gone';
+    if (deepActive() !== el) el.focus();
+    try {
+      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+        if (clear) el.select(); else el.setSelectionRange(el.value.length, el.value.length);
+      } else if (el.isContentEditable) {
+        const range = el.ownerDocument.createRange();
+        range.selectNodeContents(el);
+        if (!clear) range.collapse(false);
+        const sel = el.ownerDocument.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } catch (e) {}
+    return deepActive() === el ? 'ok' : 'not focused';
+  };
+
+  // Picks the option of select i whose text (or value) matches.
+  S.choose = (i, text) => {
+    const el = S.els[i];
+    if (!el || el.tagName !== 'SELECT') return { error: 'not a select' };
+    const want = flat(text).toLowerCase();
+    const opts = [...el.options];
+    const o = opts.find((o) => flat(o.text).toLowerCase() === want) || opts.find((o) => o.value.toLowerCase() === want) ||
+      opts.find((o) => flat(o.text).toLowerCase().includes(want));
+    if (!o) return { error: 'no option "' + text + '"; options: ' + opts.slice(0, 30).map((o) => flat(o.text)).join(' | ') };
+    el.focus();
+    el.value = o.value;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return { chose: flat(o.text) };
+  };
+
+  // Scrolls to the first element whose text, label or placeholder contains
+  // `text`, below the viewport top (down) or above its bottom (up).
+  S.find = (text, down) => {
+    const want = text.toLowerCase();
+    const vh = innerHeight;
+    let best = null;
+    const tw = document.createTreeWalker(document.body || document, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+      let hay, el;
+      if (n.nodeType === 3) { hay = n.data; el = n.parentElement; }
+      else { hay = (n.getAttribute('aria-label') || '') + ' ' + (n.getAttribute('placeholder') || '') + ' ' + (n.getAttribute('alt') || ''); el = n; }
+      if (!el || !hay.toLowerCase().includes(want) || !el.checkVisibility()) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 1 || r.height < 1) continue;
+      if (r.top >= 0 && r.top < vh && (r.bottom <= vh || r.height > vh / 2)) return 'visible';
+      if (down ? r.top >= 0 : r.bottom <= vh) { if (!best || !down) best = el; if (down) break; }
+    }
+    if (!best) return 'none';
+    best.scrollIntoView({ block: 'center', behavior: 'instant' });
+    return 'scrolled';
+  };
+
+  // For browsers with no page events: resolves once the DOM, scrolling and
+  // finished downloads have been quiet for `quiet` ms and no finite animation
+  // runs (or after `cap`), or at once with 'leaving' when the page is
+  // navigating to another document.
+  S.settle = (quiet, cap) => new Promise((resolve) => {
+    const t0 = performance.now();
+    const tick = () => {
+      if (S.leaving) return resolve('leaving');
+      const n = performance.getEntriesByType('resource').length;
+      if (n !== resources) { resources = n; mark(); }
+      const [since, anim] = S.quiet();
+      const now = performance.now();
+      if ((since >= quiet && anim === 0 && document.readyState !== 'loading') || now - t0 >= cap) return resolve(now - t0 >= cap ? 'capped' : 'quiet');
+      setTimeout(tick, Math.max(10, Math.min(50, quiet - since)));
+    };
+    tick();
+  });
+
+  // Settle state: ms since the last DOM change or scroll, finite animations running.
+  S.quiet = () => {
+    let anim = 0;
+    for (const a of document.getAnimations()) {
+      if (a.playState !== 'running') continue;
+      const timing = a.effect && a.effect.getComputedTiming ? a.effect.getComputedTiming() : null;
+      if (timing && timing.iterations === Infinity) continue;
+      anim++;
+    }
+    return [performance.now() - S.last, anim];
+  };
+})()

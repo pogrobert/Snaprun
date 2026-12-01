@@ -16,6 +16,12 @@ import SimBridge
 //   POST /type?text=&ref=&clear=1&submit=1     POST /key?name=   POST /button?name=
 //   POST /app?action=launch|terminate|restart|open_url&bundle_id=&url=
 // Every input takes udid= and settle=0 (return right after the input).
+//
+// Browser (Snaprun's own Chrome; headless=1 counts when it starts):
+//   GET /web/snapshot   POST /web/click?ref=|x=&y=&count=   POST /web/type?ref=&text=&clear=1&submit=1
+//   POST /web/key?name=   POST /web/scroll?direction=&ref=&until=
+//   POST /web/navigate?url=|action=back|forward|reload   POST /web/tabs?action=list|select|new|close&index=&url=
+//   POST /web/dialog?action=accept|dismiss&text=   POST /web/close
 // A 200 answer is text/plain; an error is 4xx/5xx with the message as text.
 
 let driver = Driver()
@@ -80,11 +86,58 @@ func route(method: String, path: String, query: [String: String]) -> (Int, Strin
       return (200, try driver.app(
         udid: query["udid"], action: query["action"] ?? "", bundleID: query["bundle_id"], url: query["url"],
         settle: settle))
+    case (_, let p) where p.hasPrefix("/web/"):
+      return (200, try webRoute(method: method, path: p, query: query, settle: settle))
     default:
       return (404, "No route \(method) \(path)\n")
     }
   } catch {
     return (422, "\(error)\n")
+  }
+}
+
+func webRoute(method: String, path: String, query: [String: String], settle: Bool) throws -> String {
+  // The page script, for routes that run it through another browser (the
+  // Claude in Chrome extension, the desktop app's pane): one script for all.
+  if path == "/web/script" { return webScript }
+  // target=chrome: the person's running Chrome (remote debugging on); else Snaprun's own.
+  let web = query["target"] == "chrome" ? Browser.real : Browser.shared
+  let headless = query["headless"].map { $0 == "1" }
+  if path != "/web/close" { try web.connect(headless: headless) }
+  switch (method, path) {
+  case ("GET", "/web/snapshot"):
+    return renderWeb(try web.snapshot())
+  case ("POST", "/web/click"):
+    return try web.click(
+      ref: query["ref"], x: query["x"].flatMap(Double.init), y: query["y"].flatMap(Double.init),
+      count: query["count"].flatMap(Int.init) ?? 1, settle: settle)
+  case ("POST", "/web/type"):
+    if let key = query["key"], query["text"] == nil { return try web.key(key, settle: settle) }
+    return try web.type(
+      ref: query["ref"], text: query["text"] ?? "", clear: query["clear"] == "1", submit: query["submit"] == "1",
+      settle: settle)
+  case ("POST", "/web/key"):
+    return try web.key(query["name"] ?? "", settle: settle)
+  case ("POST", "/web/scroll"):
+    return try web.scroll(
+      direction: query["direction"] ?? "down", ref: query["ref"], until: query["until"], settle: settle)
+  case ("POST", "/web/navigate"):
+    return try web.navigate(url: query["url"], action: query["action"], settle: settle)
+  case ("POST", "/web/tabs"):
+    return try web.tabs(
+      action: query["action"], index: query["index"].flatMap(Int.init), url: query["url"], settle: settle)
+  case ("POST", "/web/dialog"):
+    return try web.answerDialog(accept: query["action"] != "dismiss", text: query["text"], settle: settle)
+  case ("POST", "/web/eval"):
+    // For debugging: runs JS in Snaprun's isolated world on the current tab.
+    let v = try web.eval(query["js"] ?? "")
+    let data = try JSONSerialization.data(withJSONObject: [v ?? NSNull()], options: [.fragmentsAllowed])
+    return String(decoding: data, as: UTF8.self) + "\n"
+  case ("POST", "/web/close"):
+    web.shutdown()
+    return "Closed the browser\n"
+  default:
+    throw HelperError("No route \(method) \(path)")
   }
 }
 
@@ -185,7 +238,11 @@ func serve(socketPath: String) -> Never {
   for sig in [SIGTERM, SIGINT, SIGHUP] {
     signal(sig) { _ in exit(0) }
   }
-  atexit { if let p = servedSocket { unlink(p) } }
+  atexit {
+    if let p = servedSocket { unlink(p) }
+    Browser.shared.shutdown()
+    Browser.real.shutdown()  // disconnects; never quits the person's Chrome
+  }
   servedSocket = socketPath
 
   // Warm up off the request path: frameworks, device set, the first AX read.
@@ -237,6 +294,19 @@ case "do":
   }
   let (status, body) = route(method: "POST", path: "/" + args[1], query: q)
   print(body, terminator: "")
+  exit(status == 200 ? 0 : 1)
+case "web":
+  // snaprun-helper web <snapshot|click|type|...> key=value ...: one browser
+  // call, for testing (the browser closes when this process exits).
+  guard args.count >= 2 else { fail("usage: snaprun-helper web <snapshot|click|type|key|scroll|navigate|tabs|dialog> key=value ...") }
+  var q: [String: String] = [:]
+  for kv in args.dropFirst(2) {
+    let parts = kv.split(separator: "=", maxSplits: 1)
+    q[String(parts[0])] = parts.count > 1 ? String(parts[1]) : ""
+  }
+  let (status, body) = route(method: args[1] == "snapshot" ? "GET" : "POST", path: "/web/" + args[1], query: q)
+  print(body, terminator: "")
+  Browser.shared.shutdown()
   exit(status == 200 ? 0 : 1)
 case "bench":
   run { try bench(udid: arg("udid", args), n: arg("n", args).flatMap(Int.init) ?? 10) }

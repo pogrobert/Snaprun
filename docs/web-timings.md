@@ -1,0 +1,112 @@
+# Browser: how Snaprun drives Chrome, and what it costs
+
+## Which browser (2026-12-02)
+
+People need their own profile and sign-ins, so the `web_*` tools and `web_do` take a `browser`:
+
+| `browser` | What | How Snaprun reaches it | One action (click or type, then settle and read) |
+|---|---|---|---|
+| `chrome` | The person's own Chrome, with their profile and logins | **Directly** over the DevTools protocol, when they have turned on remote debugging (`chrome://inspect/#remote-debugging`; off by default, so rare). Otherwise **through the Claude in Chrome extension**'s tools | direct: the same as `own`; extension: 377 ms to type into a field, 0.9 s to jump to text, 1.7 s for a click that loads an HN page |
+| `pane` | The desktop app's browser pane (its own profile) | Its `mcp__Claude_Browser__*` tools | ~10 ms per call; 0.86 s for a click that loads an HN page |
+| `own` | Snaprun's separate Chrome | The helper, over `--remote-debugging-pipe` | 102–114 ms in-page; server time + ~110 ms when it navigates |
+
+- **Default when no browser is named:** the plugin option `browser` (`auto`). Under `auto`:
+  1. the person's Chrome, if its remote debugging is on or the extension is connected;
+  2. else the pane, when running in the desktop app;
+  3. else Snaprun's own Chrome.
+
+  A call that names a browser sets it for the calls after it. The listing's header says which browser it came from (`[your Chrome]`, `[browser pane]`, `[Snaprun's Chrome]`).
+- **The same page script runs in all of them**, so listings, refs and `web_do` behave the same everywhere. Through the extension and the pane it runs in the page's own world, so the page could see `window.__snaprun`, and it is installed again on each new document. A `VERSION` in the script replaces an older copy left on a page.
+- **Through the extension or the pane, each action is one `browser_batch` call:** the input, then a page-script call that waits in the page for quiet and reads it. Neither gives page events, so settle runs in the page: DOM and scroll quiet, finished downloads (`performance` resource entries), no finite animation. The Navigation API says when a click starts loading another document, and the mod then reads again on the new page.
+- **Extension limits:**
+  - **Results are cut at 1,000 characters**, per batch item. The read stays in the page (`__snaprun.out`), and the same batch fetches it in 900-character pieces, each closed by a marker. In the mod's copy of a batch's output, items are separated by a character the extension's display doesn't show.
+  - **Its tools act only in the session's own tab group.** Snaprun opens its tab there and never touches the person's other tabs.
+  - **Page dialogs** (alert, confirm) can't be answered through it.
+- **Clicks through the extension are real clicks** at page-pixel coordinates (`isTrusted` true, measured).
+- **The pane needs two adjustments.** It takes clicks in its screenshot's coordinate frame (800×600 for a 1024×768 page), not page pixels, and wants a fresh screenshot after a page change. So each pane batch with a click starts with a 0.1-scale screenshot, and the click is scaled to the frame. A hidden pane has a 0×0 page, and the listing says so.
+- **Measured costs from the mod, through the extension:**
+  - Any call: ~160 ms; the first of a session, ~700 ms.
+  - A click: 262 ms.
+  - The first injection of the page script: ~1.2 s.
+- **Measured cost from the mod, through the pane:** 9–16 ms per call.
+- **The direct connection to the person's Chrome:**
+  - It uses the helper's WebSocket transport, with the port read from `DevToolsActivePort` in Chrome's profile folder.
+  - Chrome asks the person to allow the connection.
+  - The helper opens and drives only its own tabs there (and tabs those open), and disconnects at exit without quitting Chrome.
+  - Tested against a Chrome started with `--remote-debugging-port`; the person's own Chrome has the setting off.
+
+## Snaprun's own Chrome
+
+2026-12-02. Chrome 158 on an M4 MacBook (16 GB), headed window, Snaprun's own profile. Times are the helper's own (`X-Snaprun-Ms` and the times in its replies); a call from the mod adds the socket round trip (~10–15 ms with `curl`).
+
+## The design
+
+- The helper starts the installed Chrome (or Chromium, Chrome for Testing, Canary) with `--remote-debugging-pipe`: DevTools protocol messages over fds 3 and 4, NUL-separated JSON. No TCP port is opened, so no other local process can attach.
+- **Profile:** `~/Library/Application Support/Snaprun/Chrome` (mode 700). Chrome 136+ refuses remote debugging on the default profile, and a separate one keeps the person's everyday browser untouched. Sign-ins made in Snaprun's window persist there.
+- **Window:** headed by default, so the person can watch and sign in; plugin option `browser_headless` (or `SNAPRUN_HEADLESS=1`) starts it without one. Flags keep an occluded window's timers and frames unthrottled, since settle waits on them.
+- **Stale browsers:** a Chrome left on the profile by a helper that died (parent pid 1) is quit at launch. One owned by another live helper (another Claude session) is reported, not killed.
+- **The page script:** `helper/Sources/snaprun-helper/WebScript.js` runs in an isolated JS world named `snaprun`. That world shares the DOM but not globals, so the page can't see or tamper with it. `Page.addScriptToEvaluateOnNewDocument` installs it as each document starts, so its DOM-change clock covers the load. The build embeds the file into the binary as a Swift string (`helper/Plugins/EmbedJS`), so the helper stays one file.
+- **The listing:** what a person can act on (links, buttons, fields, checkboxes, radios, switches, dropdowns, tabs, options, menu items, focusable custom controls, pointer-cursor divs with no role), headings, dialogs and alerts, and visible text blocks.
+  - Only elements on screen are listed, and an element is dropped when a hit test at its center lands on something else (a cookie banner, a modal). A closing line counts what is above, below or covered.
+  - Walks open shadow roots and same-origin frames; cross-origin frames are counted, not listed.
+  - Password values are masked.
+  - It uses the iOS grammar, so `parseElements` and the deciders carry over:
+
+```
+news.ycombinator.com/ "Hacker News": 163 elements, read in 5 ms
+e9 link "Hacker News" @130,12 98x17
+e10 link "new" @233,12 27x17
+e334 field "Email" = "ann@example.com" #email @71,86 147x22 required
+e337 checkbox "I agree to the terms" #agree @34,151 13x13 checked
+(12 above, 1 covered by something on top)
+```
+
+- **Refs:** the same RefTable as iOS (role, name, id/testid/name attribute, and which of its kind). Refs are mapped to the page script's element list each read, and a ref never given out is refused. Every input reads the page first and refuses a ref no longer on screen.
+- **Input:**
+  - Clicks are real mouse events (`Input.dispatchMouseEvent`) at the center of the element's visible part, after scrolling it into view. They are refused with what covers the element.
+  - Typing clicks the field, then selects its text with `clear`, then `Input.insertText`, then Enter with `submit`.
+  - A native `<select>` can't be clicked (its menu is the OS's), so typing into a dropdown chooses the matching option and fires `input` and `change`.
+  - Keys, wheel scrolling, back, forward and reload, tabs, and JS dialogs (`Page.handleJavaScriptDialog`) are also supported.
+  - A link that opens a new tab switches to it.
+
+## Settle
+
+After each input the helper waits until all three hold, capped at 3 s:
+1. A main-frame navigation the input started has reached DOMContentLoaded.
+2. No document, XHR, fetch or script request has been in flight for 100 ms. Images, fonts, media and beacons don't change the listing, and ads keep them going. A request older than 2 s is ignored (long polls, streams).
+3. No DOM mutation or scroll for 100 ms, and no finite animation running. Infinite ones (spinners) are ignored.
+
+A JS dialog ends the wait at once: the page is blocked until it is answered, and the listing says so. A click whose handler opens `alert()` gets no reply from Chrome until the alert closes, so input calls stop waiting when a dialog opens.
+
+Chrome's own `networkIdle` lifecycle event was not used: it came 0.5–0.9 s after the page was usable (the research run in `browser-approach.md`).
+
+## Measurements
+
+| What | Time |
+|---|---|
+| Chrome cold start to the first read (headed, about:blank) | 690 ms |
+| Read, example.com / HN front page / local form | 2 / 5–15 / 1–3 ms |
+| Open example.com (navigate + settle) | 108 + 239 ms |
+| Open news.ycombinator.com | 873–1492 + 140–249 ms |
+| Click a link that navigates (HN "past" ↔ "comments", 6 runs) | dispatch 5–9 ms; settle 466–1173 ms, of which the network was 454–1164 ms |
+| In-page click: checkbox, ARIA switch, pointer-cursor div, submit (local form) | dispatch 2–4 ms, settle 102–114 ms |
+| Type 15 chars into a field / choose a dropdown option | 3–5 ms / 2 ms, settle ~105 ms |
+| Click that opens `alert()` | 23 ms to the listing showing the dialog |
+| Answer a dialog | 1–2 ms, settle ~111 ms |
+| `scroll until` text far below | 110 ms, one jump |
+| Link with `target=_blank` | 28 ms + 223 ms settle across both tabs |
+
+- **The script at document start saved ~100 ms per navigation.** Before, the DOM clock started at the first call after the load, so every navigation paid another full 100 ms of quiet: DOM quiet came 105 ms after network quiet. It now comes 2 ms after.
+- **In-page actions cost ~100 ms, almost all of it the quiet window.** `SNAPRUN_WEB_QUIET_MS` sets the window, for tuning. A shorter one would speed every action up and miss slower re-renders.
+- **Known gap: changes on a timer.** A change a page makes 600 ms after a click, with no request, arrives after settle ends. Seeing page timers would mean hooking `setTimeout` in the page's own world, where the page could see it. `web_do` has a `wait` action for this case.
+
+## web_do runs (Opus deciding)
+
+- **The person's Chrome, through the extension:** two goals (open HN "new", then the first story's comments), 2 actions and 4 decisions, 6.4 s in all.
+- **Snaprun's own Chrome:** one goal (open "past"), 1 action, 2.1 s; the click and settle took 367 ms.
+
+## Not done yet
+
+- **File choosers and downloads.**
+- **Cross-origin iframes:** they need `Target.setAutoAttach` per frame.
+- **A live view in the desktop pane:** screencast through the `Client` element.

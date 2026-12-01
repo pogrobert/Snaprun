@@ -3,10 +3,22 @@
   "version": "0.1.0",
   "description": "Fast browser, iOS Simulator and Android emulator control for Claude Code.",
   "userConfig": {
+    "browser": {
+      "type": "string",
+      "title": "Browser",
+      "description": "Where the web tools act when a call names none: auto (your own Chrome through Claude in Chrome when it is connected, else the desktop app's browser pane, else Snaprun's own Chrome), chrome, pane or own.",
+      "default": "auto"
+    },
+    "browser_headless": {
+      "type": "boolean",
+      "title": "Headless browser",
+      "description": "Start Snaprun's Chrome without a window. Off by default, so you can watch it and sign in to sites in its own profile.",
+      "default": false
+    },
     "decision_model": {
       "type": "string",
       "title": "Decision model",
-      "description": "The model ios_do uses to pick each action when the call names none: a Claude model (opus, sonnet, haiku), jev, openrouter:<model id> (any decision model on OpenRouter's Decisions API), or systemone:<model> (any System One provider; set systemone_url and its key).",
+      "description": "The model ios_do and web_do use to pick each action when the call names none: a Claude model (opus, sonnet, haiku), jev, openrouter:<model id> (any decision model on OpenRouter's Decisions API), or systemone:<model> (any System One provider; set systemone_url and its key).",
       "default": "opus"
     },
     "fallback_model": {
