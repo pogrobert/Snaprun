@@ -1,0 +1,6 @@
+.DS_Store
+node_modules/
+mod/.claude-plugin/types/
+mod/tsconfig.json
+helper/.build/
+helper/.swiftpm/

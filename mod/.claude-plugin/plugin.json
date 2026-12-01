@@ -1,0 +1,5 @@
+{
+  "name": "snaprun",
+  "version": "0.1.0",
+  "description": "Fast browser, iOS Simulator and Android emulator control for Claude Code."
+}
