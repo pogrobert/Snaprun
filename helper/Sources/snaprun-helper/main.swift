@@ -110,7 +110,7 @@ func webRoute(method: String, path: String, query: [String: String], settle: Boo
   case ("POST", "/web/click"):
     return try web.click(
       ref: query["ref"], x: query["x"].flatMap(Double.init), y: query["y"].flatMap(Double.init),
-      count: query["count"].flatMap(Int.init) ?? 1, settle: settle)
+      count: query["count"].flatMap(Int.init) ?? 1, force: query["force"] == "1", settle: settle)
   case ("POST", "/web/type"):
     if let key = query["key"], query["text"] == nil { return try web.key(key, settle: settle) }
     return try web.type(

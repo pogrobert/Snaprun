@@ -64,7 +64,7 @@ final class Browser {
   /// How long the network and the DOM must stay quiet to call the page settled.
   static let quietMs = Double(ProcessInfo.processInfo.environment["SNAPRUN_WEB_QUIET_MS"] ?? "") ?? 100
   /// Most visible text blocks listed per read.
-  static let maxText = 80
+  static let maxText = 150
 
   private var cdp: CDP?
   private var headless = ProcessInfo.processInfo.environment["SNAPRUN_HEADLESS"] == "1"
@@ -478,11 +478,13 @@ final class Browser {
         continue
       }
       if netQuietAt == nil { netQuietAt = now }
-      guard let q = (try? eval("__snaprun.quiet()", timeout: 1)) as? [Double], q.count == 2 else {
+      guard let q = (try? eval("__snaprun.quiet()", timeout: 1)) as? [Double], q.count >= 2 else {
         usleep(10_000)
         continue
       }
-      if q[0] >= Browser.quietMs && q[1] == 0 { return (navigated ? "loaded, then quiet" : "quiet") + phases() }
+      // Busy: aria-busy, a progress bar or a "Loading…" text on screen.
+      let pageBusy = q.count > 2 && q[2] > 0
+      if q[0] >= Browser.quietMs && q[1] == 0 && !pageBusy { return (navigated ? "loaded, then quiet" : "quiet") + phases() }
       usleep(useconds_t(max(10, min(50, Browser.quietMs - q[0])) * 1000))
     }
   }
@@ -541,15 +543,20 @@ final class Browser {
     return (x, y)
   }
 
-  func click(ref: String?, x: Double?, y: Double?, count: Int, settle: Bool) throws -> String {
+  /// Roles that are content, not controls: a click on them rarely does anything.
+  static let notControls: Set<String> = ["heading", "text", "alert", "dialog"]
+
+  func click(ref: String?, x: Double?, y: Double?, count: Int, force: Bool = false, settle: Bool) throws -> String {
     try act(settle: settle) {
       if let ref {
         let row = try row(ref)
-        if row.role == "popup" {
+        if row.role == "select" {
           // A native <select> opens an OS menu that page input can't reach.
-          if let tag = (try? eval("__snaprun.els[\(row.index)].tagName")) as? String, tag == "SELECT" {
-            throw HelperError("\(ref) is a dropdown: choose an option with web_type, ref \(ref) and the option's text.")
-          }
+          throw HelperError("\(ref) is a native dropdown: choose an option with web_type, ref \(ref) and the option's text.")
+        }
+        if Browser.notControls.contains(row.role) && !force {
+          throw HelperError(
+            "\(ref) is \(row.role == "alert" ? "an" : "a") \(row.role), not a control: clicking it usually does nothing. Click the control you mean; to close an open dropdown use web_type key \"dismiss\"; force: true clicks it anyway.")
         }
         let (px, py) = try point(ref, row)
         try mouse(px, py, count: count)
@@ -618,6 +625,12 @@ final class Browser {
 
   func key(_ name: String, settle: Bool) throws -> String {
     try act(settle: settle) {
+      if name.lowercased() == "dismiss" {
+        // Close an open dropdown or menu: Escape, then focus moved away.
+        try press("escape")
+        _ = try? eval("__snaprun.dismiss()")
+        return "Dismissed what was open"
+      }
       try press(name)
       return "Pressed \(name)"
     }
@@ -628,7 +641,7 @@ final class Browser {
       var target = ""
       if let ref {
         let row = try row(ref)
-        if row.role == "popup",
+        if row.role == "select",
           let r = try eval("__snaprun.choose(\(row.index), \(jsString(text)))") as? [String: Any]
         {
           if let error = r["error"] as? String { throw HelperError("\(ref): \(error)") }

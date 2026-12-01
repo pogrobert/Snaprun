@@ -11,7 +11,7 @@
 // (aria-labelledby, aria-label, <label>, alt, text, title, placeholder).
 (() => {
   // Bump with every change: a page holding an older copy gets this one.
-  const VERSION = 8;
+  const VERSION = 9;
   if (window.__snaprun && window.__snaprun.version === VERSION) return;
   const S = (window.__snaprun = { version: VERSION, els: [], last: performance.now() });
   // Whitespace collapsed; zero-width characters (Meta names icon buttons "\u200b") dropped.
@@ -50,7 +50,9 @@
       return INPUT[ty] || 'field';
     }
     if (t === 'TEXTAREA') return 'textarea';
-    if (t === 'SELECT') return 'popup';
+    // A native <select> (its menu is the OS's: choose by text) apart from a
+    // custom dropdown (role combobox: click it open, then click the option).
+    if (t === 'SELECT') return 'select';
     if (EDITABLE.has(el.getAttribute('contenteditable')) && !(el.parentElement && el.parentElement.isContentEditable)) return 'textarea';
     if (aria && aria in ARIA) return ARIA[aria];
     if (t === 'A' && el.hasAttribute('href')) return 'link';
@@ -102,7 +104,9 @@
     if (role === 'secure') return el.value ? '•'.repeat(Math.min(el.value.length, 8)) : '';
     if (t === 'SELECT') return flat(el.selectedOptions && el.selectedOptions[0] ? el.selectedOptions[0].text : '');
     if (t === 'INPUT' && el.type === 'file') return el.files && el.files.length ? [...el.files].map((f) => f.name).join(', ') : '';
-    if ((t === 'INPUT' && !['checkbox', 'radio', 'submit', 'button', 'reset', 'image'].includes(el.type)) || t === 'TEXTAREA') return el.value;
+    // A spin field (Meta's hours and minutes) may keep its value in ARIA only.
+    const aria = el.getAttribute('aria-valuetext') || el.getAttribute('aria-valuenow');
+    if ((t === 'INPUT' && !['checkbox', 'radio', 'submit', 'button', 'reset', 'image'].includes(el.type)) || t === 'TEXTAREA') return el.value || aria || '';
     if (role === 'textarea') return cut(flat(el.innerText), 200);
     return el.getAttribute('aria-valuetext') || el.getAttribute('aria-valuenow') || '';
   };
@@ -119,8 +123,10 @@
     return a;
   };
 
-  const statesOf = (el, role, focused) => {
+  const statesOf = (el, role, focused, activeIds) => {
     const s = [];
+    // The option a typeahead has highlighted (Return would pick it).
+    if (el.id && activeIds && activeIds.has(el.id)) s.push('active');
     const a = (k) => el.getAttribute(k);
     if (el.disabled || a('aria-disabled') === 'true') s.push('disabled');
     if (el.checked === true || a('aria-checked') === 'true') s.push('checked');
@@ -178,6 +184,7 @@
     const hidden = new Set(); // covered by something on top: their text isn't shown either
     let above = 0, below = 0, covered = 0, frames = 0;
     const focused = deepActive();
+    const activeIds = new Set([...document.querySelectorAll('[aria-activedescendant]')].map((e) => e.getAttribute('aria-activedescendant')));
     const vw = innerWidth, vh = innerHeight;
     const roots = [];
     const boxes = new Map();
@@ -206,7 +213,7 @@
       S.els.push(el);
       rows.push([S.els.length - 1, role, name, cut(flat(valueOf(el, role)), 200), idOf(el),
         Math.round(r.left + box.x), Math.round(r.top + box.y), Math.round(r.width), Math.round(r.height),
-        statesOf(el, role, focused)]);
+        statesOf(el, role, focused, activeIds)]);
     };
 
     // Elements a person can act on, in document order, through open shadow
@@ -418,9 +425,9 @@
       if (S.leaving) return resolve('leaving');
       const n = performance.getEntriesByType('resource').length;
       if (n !== resources) { resources = n; mark(); }
-      const [since, anim] = S.quiet();
+      const [since, anim, busy] = S.quiet();
       const now = performance.now();
-      if ((since >= quiet && anim === 0 && document.readyState !== 'loading') || now - t0 >= cap) return resolve(now - t0 >= cap ? 'capped' : 'quiet');
+      if ((since >= quiet && anim === 0 && !busy && document.readyState !== 'loading') || now - t0 >= cap) return resolve(now - t0 >= cap ? (busy ? 'still busy' : 'capped') : 'quiet');
       setTimeout(tick, Math.max(10, Math.min(50, quiet - since)));
     };
     tick();
@@ -449,7 +456,36 @@
     return 'armed';
   };
 
-  // Settle state: ms since the last DOM change or scroll, finite animations running.
+  // Something on screen says it is still working: aria-busy, a progress bar,
+  // or a short "Loading…" text (Meta's audience dialog before its fields).
+  let busyTick = 0;
+  S.busy = () => {
+    for (const el of document.querySelectorAll('[aria-busy="true"],[role=progressbar]')) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && el.checkVisibility()) return true;
+    }
+    // The text check walks the document: every third call.
+    if (busyTick++ % 3) return S.lastBusy || false;
+    S.lastBusy = false;
+    const found = document.evaluate("//*[not(*)][string-length(normalize-space(.)) < 14][starts-with(normalize-space(.), 'Loading') or starts-with(normalize-space(.), 'Searching')]", document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+    for (let i = 0; i < found.snapshotLength; i++) {
+      const el = found.snapshotItem(i);
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && el.checkVisibility()) { S.lastBusy = true; break; }
+    }
+    return S.lastBusy;
+  };
+
+  // Closes what is open (a dropdown, a menu) the way a person would: Escape
+  // on the focused element, then focus moved away.
+  S.dismiss = () => {
+    const a = deepActive();
+    for (const type of ['keydown', 'keyup']) (a || document.body).dispatchEvent(new KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, composed: true }));
+    if (a && a.blur) a.blur();
+    return 'dismissed';
+  };
+
+  // Settle state: ms since the last DOM change or scroll, finite animations running, busy.
   S.quiet = () => {
     let anim = 0;
     for (const a of document.getAnimations()) {
@@ -458,6 +494,6 @@
       if (timing && timing.iterations === Infinity) continue;
       anim++;
     }
-    return [performance.now() - S.last, anim];
+    return [performance.now() - S.last, anim, S.busy() ? 1 : 0];
   };
 })()

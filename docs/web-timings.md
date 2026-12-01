@@ -122,6 +122,27 @@ Chrome's own `networkIdle` lifecycle event was not used: it came 0.5–0.9 s aft
 - **Both page styles work:** an input the page creates on click (Meta) and a hidden input behind a button (TikTok). Uploads take 0.15 s in Snaprun's Chrome and ~1.1 s through the extension.
 - **The pane can't upload.**
 
+## Many actions per call: `web_pick` and `web_steps` (2026-12-02)
+
+A real run through the extension showed where the time goes. Each Snaprun action took ~1 s, but Claude's own turn between actions took 5–6 s. Picking 28 audience countries one call at a time took about 5 minutes, and `web_do` went astray on 3 of its 4 goals. So:
+
+- **`web_pick(into, items)`** types each item into a typeahead, waits until its option appears (exact name or id first, so "Lithuania" beats "Vilnius, Lithuania"), clicks it, and moves on. On a test typeahead that answers in 400 ms: 6 countries in 3.8 s in Snaprun's Chrome, and ~2.8 s per item through the extension.
+- **`web_steps(steps)`** runs a written list back to back. Targets are found by role and name, like `button "Next"` or `field "Locations"`, since refs change as the page does. Each step waits up to 3 s for its target and checks its result, and the run stops at the first failure. `save_as` keeps the steps, with `{{name}}` placeholders, in the plugin's store; `flow` plus `vars` replays them.
+
+  A 9-step test post (custom dropdown, typeahead, a spin field, schedule, check) took:
+  - **Snaprun's Chrome:** 1.5 s.
+  - **Your Chrome through the extension:** 9.5 s.
+  - **Replayed with new vars:** the same times, with no model call.
+- **`web_do`'s model** got `pick` and `dismiss` actions. "Facebook only plus three countries" took 3 actions in 5.9 s.
+
+Other fixes from the same run:
+- **Settle waits for busy states:** `aria-busy`, a progress bar, or a short "Loading…" or "Searching…" text on screen.
+- **Spin fields show their ARIA value,** for example `field "hours" = "3"`. The option a typeahead highlights is marked `active`.
+- **Two kinds of dropdown.** A native `<select>` is role `select` (choose by typing its text); a custom one is `popup` (click it open, then click the option).
+- **Clicks on `heading`, `text`, `alert` and `dialog` lines are refused** unless `force: true`, because they are content, not controls. `web_type` key `"dismiss"` closes an open dropdown: Escape, then focus moved away.
+- **`web_do` runs within a time budget** (`max_seconds`, default 150). It returns with the steps done so far, and stops when its call is cancelled.
+- **Reads through the extension ask for about as many pieces as the last read needed,** not always 14. A browser page such as the new-tab page fails at once instead of waiting 8 s.
+
 ## web_do runs (Opus deciding)
 
 - **The person's Chrome, through the extension:** two goals (open HN "new", then the first story's comments), 2 actions and 4 decisions, 6.4 s in all.
