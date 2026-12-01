@@ -223,6 +223,73 @@ What is left is mostly the app: Settings' animations end 0.6–1.2 s after the t
 
 End to end, the three goals with Jev took 12.0 / 10.5 / 9.9 s (32.4 s) against 10.5 / 9.7 / 9.8 s (30.0 s) before: inside the tool 12.2 s against 13.6 s, but the two outer main-model turns around each call (~6–8 s per goal) vary by more than that and are now ~60% of the total. For short goals the remaining lever is fewer outer turns per unit of work: bigger goals per `ios_do` call, not a faster inner loop.
 
+## Several goals per call (2026-12-01, night)
+
+`ios_do(goals: [{goal, success}, …])` runs the goals in order in one call, each from where the last ended; the first goal not reached stops the list. A `prompt.compose` section (`snaprun:ios`, session scope, only when the tools are offered) tells Claude to hand over whole tasks and batch consecutive ones; it applies from the next new session or compaction.
+
+The three Settings goals in one call with Jev, from a reset Settings, timed as before (timestamp, call, timestamp):
+
+| | End to end |
+|---|---|
+| Built-in screenshots and taps (3 goals) | 46.2 s |
+| `ios_do` + Jev, three calls (each from a reset root) | 30.0–32.4 s |
+| `ios_do` + Jev, **one call with `goals`** | **24.5 s** (22.6 s inside the tool) |
+
+- 1.9x the baseline. One pair of outer turns instead of three.
+- The bundled run took 13 actions where the separate runs took 6: each goal now starts on the previous goal's detail page, and Jev tended to scroll that page before going back. Starting state matters more than with a reset per goal.
+- The first bundled try looped (Settings ↔ General) and stopped at 12 steps: on the Settings root there is no "Developer" option until the list scrolls (Settings exposes only visible rows), and "back" was only "tap button 'Settings' #BackButton", easy to confuse with the goal's "in Settings". Fixes: an explicit `back` option whenever a back button is on screen, a `scroll_down` description that says lists show only visible rows, and cycle detection (a screen seen twice before in the same goal sends that step to Opus).
+- `goals` can arrive as an array or as its JSON text; both are accepted.
+
+## A real app: Stamplyn (React Native, Expo Go) (2026-12-01, night)
+
+Stamplyn's published main branch in Expo Go on its own simulator, load ~15. Read-only goals.
+
+Perception, fixed as found:
+
+- **The tab bar had no children.** React Navigation's tab bar answers as an `AXGroup "Tab Bar"` with an empty `AXChildren`, though a hit test at a tab finds `AXRadioButton "Lists"` (with `AXSelected`). The helper now probes a labeled group of 100×30 points or more that has no children: hit tests every 20 points across it (~2 ms each; three rows when it is 120 points tall or more), at most 3 groups per read, and lists what they find as its children. The five tabs now list as `radio "Map" … selected`.
+- **MapKit pins were listed twice** (each pin once per layer, same frames). Elements with the same role, label, value and frame are listed once.
+- **The on-screen keyboard** added ~33 plain `button "q"`… lines, and Jev tapped keys one by one instead of using its "type" option. The helper detects the keyboard by shape (the `shift`/`space`/`delete`/`more` ids plus 10+ one-character buttons), leaves out every key at or below the top key row except the return key (`search`, `go`, `done`…), and adds one line, `(keyboard up from y=597 (33 keys not listed; type with ios_type))`. The search screen went from 45 listed elements to 12.
+- The app's own accessibility: every map pin is just "Map pin" (no place name), and Expo Go's developer-menu gear floats over the screen.
+
+Goals, one call each, timed end to end:
+
+| Goals | Jev | Opus 5.5 |
+|---|---|---|
+| Open Lists tab; open Passport tab; Map tab and open the Yerevan album | 4 actions, **15.2 s** (decisions p 0.99–1.00) | not run |
+| Back to the plain map (from a search over an album sheet); search "Cascade" and open Cascade Complex | 17 actions, 46.9 s, 8 steps handed to Opus | **8 actions, 26.7 s** |
+
+- Plain navigation (tabs, a list row): Jev is fast and sure, as on Settings.
+- Sheets and in-between states: Jev has no "dismiss the sheet" option (Opus swiped it down), and after opening a result its done-probability stayed under 0.8, so it wandered until cycle detection or a "none" pick handed steps to Opus. Opus took half the actions and finished 20 s sooner despite ~1 s decisions.
+- So Opus stays the default; Jev pays off on simple navigation. A hybrid (Jev while it is sure, Opus at the first doubt, a swipe-to-dismiss option, Opus to judge "done" when Jev's probability is between 0.4 and 0.8) is the obvious next step.
+- No sign-in was needed for these screens. Location ("Show where you are") was not tried: it would raise a system permission alert, and granting or denying it changes the simulator's state.
+
+## Tuning Jev on recorded screens (2026-12-01, night)
+
+Jev cannot be trained on our data, so the tuning is in what Snaprun sends it. Method: 25 decision points captured from Settings and Stamplyn (goal, success, the exact listing, the acceptable next moves, a realistic step history), replayed offline against `jev-latest` under variants of the options, state and questions; ~25 parallel requests a run, a few seconds and a fraction of a cent. Jev's answers vary slightly between runs (±1 case), so variants were run at least twice.
+
+| Variant | Right (of 23 valid cases) |
+|---|---|
+| v0, the design in use | 20 (87%), twice |
+| v3: labeled generic elements and images as tap options; a parallel `where` Choice (here / below / inside / elsewhere / reached) that code composes into back or scroll; a parallel `is_target` Noul that counts toward done when `where` = reached | **21 (91%)**, twice |
+
+Findings:
+
+- Step history matters most for "done": without it, Jev doubted done screens; with it every done case passed in every variant.
+- The biggest live gain came from perception, not the questions: Stamplyn's album and landmark headers are groups with an identifier (`#Yerevan`) and no children, so their Back, title and Save buttons were never listed, and both Jev and Opus had no visible way out (Opus swiped the sheet down). The empty-container probe now covers groups with an identifier too.
+- A "dismiss the sheet" option did not help once the Back button was visible.
+- Left: Jev believes Developer sits further down inside General (app-layout knowledge; in the loop, "scroll down" is no longer offered right after a scroll that hit the end), and the single unlabeled "Map pin" after a search is ambiguous against "the landmark is shown".
+
+Live, after porting v3 to the mod, same start (the Yerevan album open), same two goals (back to the plain map; search "Cascade" and open Cascade Complex), timed end to end:
+
+| | Actions | End to end |
+|---|---|---|
+| Jev before tuning | 17 | 46.9 s |
+| Opus, before the header fix | 8 | 26.7 s |
+| Opus, after the header fix | 6 | 21.6 s |
+| **Jev after tuning** | 6 (one step handed to Opus by cycle detection) | **13.2 s** |
+
+The three Settings goals bundled with Jev, as a regression check: 11 actions (13 before), 25.1 s (24.5 s before, this run included a fresh helper start).
+
 ## Not done yet
 
 - Orientation: input assumes portrait points.

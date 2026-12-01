@@ -114,6 +114,7 @@ static id SBTranslator;
 @property (nonatomic, strong, nullable) xpc_connection_t dtuConnection;
 @property (nonatomic, strong, nullable) NSDate *dtuFailedAt;
 @property (nonatomic, readwrite, copy) NSString *inputTransport;
+@property (nonatomic) NSInteger probedContainers;
 @end
 
 @implementation SBSimulator
@@ -286,7 +287,47 @@ static NSArray *SBAttributes;
   e.depth = depth;
   e.platformElement = element;
   [out addObject:e];
-  for (id child in [element accessibilityChildren]) [self walk:child depth:depth + 1 into:out];
+  NSArray *children = [element accessibilityChildren];
+  // Some containers answer no children although their contents are there to
+  // hit-test: React Navigation's tab bar is an AXGroup "Tab Bar" with no
+  // children whose tabs a hit test finds; Stamplyn's album header is a group
+  // "#Yerevan" with no children over its close and save buttons. For a
+  // labeled or identified group of some size
+  // with no children, probe a grid of points across it (~2 ms a probe) and
+  // walk what is found as its children. At most 3 such groups per read.
+  if (children.count == 0 && [e.role isEqualToString:@"AXGroup"] && (e.label.length || e.identifier.length) &&
+      e.frame.size.width >= 100 &&
+      e.frame.size.height >= 30 && self.probedContainers < 3) {
+    self.probedContainers += 1;
+    children = [self probe:e.frame];
+  }
+  for (id child in children) [self walk:child depth:depth + 1 into:out];
+}
+
+- (NSArray *)probe:(CGRect)area {
+  NSMutableArray *found = [NSMutableArray array];
+  NSMutableSet<NSString *> *seen = [NSMutableSet set];
+  NSArray<NSNumber *> *rows = area.size.height >= 120 ? @[ @0.25, @0.5, @0.75 ] : @[ @0.5 ];
+  SEL hitSel = NSSelectorFromString(@"objectAtPoint:displayId:bridgeDelegateToken:");
+  SEL elementSel = NSSelectorFromString(@"macPlatformElementFromTranslation:");
+  for (NSNumber *row in rows) {
+    CGFloat y = CGRectGetMinY(area) + area.size.height * row.doubleValue;
+    for (CGFloat x = CGRectGetMinX(area) + 10; x < CGRectGetMaxX(area); x += 20) {
+      id hit = ((id (*)(id, SEL, CGPoint, unsigned, id))objc_msgSend)(SBTranslator, hitSel, CGPointMake(x, y), 0, self.token);
+      if (!hit) continue;
+      [hit setValue:self.token forKey:@"bridgeDelegateToken"];
+      id element = ((id (*)(id, SEL, id))objc_msgSend)(SBTranslator, elementSel, hit);
+      if (!element) continue;
+      [element setValue:self.token forKeyPath:@"translation.bridgeDelegateToken"];
+      CGRect f = [element accessibilityFrame];
+      if (CGRectEqualToRect(f, area) || CGRectContainsRect(f, area)) continue; // the container itself
+      NSString *key = [NSString stringWithFormat:@"%@|%@", [element accessibilityLabel], NSStringFromRect(f)];
+      if ([seen containsObject:key]) continue;
+      [seen addObject:key];
+      [found addObject:element];
+    }
+  }
+  return found;
 }
 
 - (NSArray<SBElement *> *)snapshot:(NSError **)error {
@@ -311,6 +352,7 @@ static NSArray *SBAttributes;
     return nil;
   }
   NSMutableArray *out = [NSMutableArray array];
+  self.probedContainers = 0;
   [self walk:root depth:0 into:out];
   return out;
 }

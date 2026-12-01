@@ -367,14 +367,24 @@ async function jevKey($: EngineInterface, options: Record<string, unknown>): Pro
   return typesafeKey || undefined
 }
 
-type Element = { ref: string; role: string; label?: string; value?: string; id?: string; y: number; flags: string }
+type Element = { ref: string; role: string; label?: string; value?: string; id?: string; y: number; w: number; h: number; flags: string }
 
 function parseElements(screen: string): Element[] {
   const out: Element[] = []
   for (const line of screen.split('\n').slice(1)) {
-    const m = /^(e\d+) (\S+)(?: "([^"]*)")?(?: = "([^"]*)")?(?: #(\S+))? @(-?\d+),(-?\d+) \d+x\d+(.*)$/.exec(line)
+    const m = /^(e\d+) (\S+)(?: "([^"]*)")?(?: = "([^"]*)")?(?: #(\S+))? @(-?\d+),(-?\d+) (\d+)x(\d+)(.*)$/.exec(line)
     if (!m) continue
-    out.push({ ref: m[1]!, role: m[2]!, label: m[3], value: m[4], id: m[5], y: Number(m[7]), flags: (m[8] ?? '').trim() })
+    out.push({
+      ref: m[1]!,
+      role: m[2]!,
+      label: m[3],
+      value: m[4],
+      id: m[5],
+      y: Number(m[7]),
+      w: Number(m[8]),
+      h: Number(m[9]),
+      flags: (m[10] ?? '').trim(),
+    })
   }
   return out
 }
@@ -383,7 +393,11 @@ const TAPPABLE = new Set(['button', 'cell', 'link', 'switch', 'checkbox', 'tab',
 const TEXT_ROLES = new Set(['field', 'search', 'secure', 'textarea'])
 
 /** The actions Jev can choose between on this screen, keyed by option name. */
-function jevOptions(screen: string, goal: string): Map<string, { description: string; action: Action }> {
+function jevOptions(
+  screen: string,
+  goal: string,
+  canScroll = true,
+): Map<string, { description: string; action: Action }> {
   const options = new Map<string, { description: string; action: Action }>()
   const quoted = [...goal.matchAll(/["“']([^"”']{1,80})["”']/g)].map(m => m[1]!)
   for (const e of parseElements(screen)) {
@@ -399,7 +413,20 @@ function jevOptions(screen: string, goal: string): Map<string, { description: st
       )
       continue
     }
-    if (!TAPPABLE.has(e.role) && !(e.label && e.id)) continue
+    // React Native often exposes a pressable without a button role, as a
+    // labeled generic element or image ("Map pin"): offer those too, unless
+    // they cover a quarter of the screen (a backdrop, a map).
+    const pressable = (e.role === 'genericelement' || e.role === 'image') && e.label && e.w * e.h < 402 * 874 * 0.25
+    if (!TAPPABLE.has(e.role) && !(e.label && e.id) && !(pressable && !offscreen)) continue
+    if (e.id === 'BackButton' && !offscreen) {
+      options.set('back', {
+        description:
+          `Go back to the previous screen${e.label ? ` ("${e.label}")` : ''} with the back button: ` +
+          'the right move when what the goal needs is not on this screen nor inside it',
+        action: { action: 'tap', ref: e.ref },
+      })
+      continue
+    }
     if (offscreen) {
       if (!e.label) continue
       options.set(`scrolltap_${e.ref}`, {
@@ -410,7 +437,10 @@ function jevOptions(screen: string, goal: string): Map<string, { description: st
       options.set(`tap_${e.ref}`, { description: `Tap the ${what}`, action: { action: 'tap', ref: e.ref } })
     }
   }
-  options.set('scroll_down', { description: 'Scroll down to see more of the screen', action: { action: 'scroll', direction: 'down' } })
+  if (canScroll) options.set('scroll_down', {
+    description: 'Scroll down to see more of this screen: lists show only their visible rows, so what you need may be further down',
+    action: { action: 'scroll', direction: 'down' },
+  })
   options.set('home', { description: 'Press the Home button to leave the app', action: { action: 'button', name: 'home' } })
   options.set('wait', { description: 'Wait: the screen is still loading', action: { action: 'wait', ms: 1000 } })
   options.set('none', { description: 'None of these actions makes progress toward the goal', action: { action: 'none' } })
@@ -432,8 +462,9 @@ async function decideWithJev(
   success: string,
   steps: string[],
   screen: string,
+  canScroll: boolean,
 ): Promise<JevDecision> {
-  const options = jevOptions(screen, goal)
+  const options = jevOptions(screen, goal, canScroll)
   const criteria: Record<string, string> = {}
   for (const [name, o] of options) criteria[name] = o.description
   const body = {
@@ -450,6 +481,25 @@ async function decideWithJev(
         instructions:
           'Which one action, taken now on the current `screen`, best moves toward `goal`? `steps_so_far` lists what was already done; do not repeat an action that left the screen unchanged.',
         criteria,
+      },
+      // Asked alongside, in parallel: where the target is. Code turns
+      // "elsewhere" into going back and "below" into scrolling, which Jev's
+      // pick alone got wrong on sub-pages (offline tuning, 25 recorded screens).
+      where: {
+        type: 'choice',
+        instructions: 'Where is what `goal` needs, relative to the current `screen`?',
+        criteria: {
+          here: 'It is on the current screen now (visible).',
+          below: 'It is on this same screen further down, so scrolling this screen will reveal it.',
+          inside: 'It is reached by opening one of the items on this screen.',
+          elsewhere: 'It is not on this screen or inside it: go back, or to another tab or screen first.',
+          reached: 'The current screen already is what the goal asks for.',
+        },
+      },
+      is_target: {
+        type: 'noul',
+        instructions:
+          'Is the current `screen` the very page, item or state that `goal` asks for (its title, header or selected state shows it), rather than a list or map that merely contains it?',
       },
     },
   }
@@ -469,15 +519,34 @@ async function decideWithJev(
   const data = JSON.parse(response.text) as {
     answers: {
       done?: { noul: number }
+      is_target?: { noul: number }
+      where?: { choice: string; confidence: number }
       next?: { choice: string; confidence: number; probabilities: Record<string, number> }
     }
     usage?: { input_tokens: number }
   }
   const tokens = data.usage?.input_tokens ?? 0
-  const done = data.answers.done?.noul ?? 0
+  const where = data.answers.where
+  // Done when the success check says so, or when the screen is the target
+  // itself and "where" agrees it has been reached.
+  const done = Math.max(
+    data.answers.done?.noul ?? 0,
+    where?.choice === 'reached' ? (data.answers.is_target?.noul ?? 0) : 0,
+  )
   if (done >= JEV_DONE_AT) return { kind: 'done', probability: done, ms, tokens }
   const next = data.answers.next
   if (!next) return { kind: 'escalate', why: 'Jev gave no choice', ms, tokens }
+  let choice = next.choice
+  if (where && where.confidence >= 0.4) {
+    const move = options.get(choice)?.action.action
+    if (where.choice === 'elsewhere' && options.has('back') && choice !== 'back') choice = 'back'
+    else if (where.choice === 'below' && options.has('scroll_down') && move !== 'tap' && move !== 'scroll_tap')
+      choice = 'scroll_down'
+  }
+  if (choice !== next.choice) {
+    const picked = options.get(choice)!
+    return { kind: 'act', action: picked.action, option: `${choice} (where: ${where!.choice})`, confidence: where!.confidence, probability: where!.confidence, ms, tokens }
+  }
   const picked = options.get(next.choice)
   const probability = next.probabilities[next.choice] ?? 0
   if (!picked || next.choice === 'none') return { kind: 'escalate', why: 'Jev found no fitting action', ms, tokens }
@@ -488,8 +557,19 @@ async function decideWithJev(
 
 async function runGoal(
   $: EngineInterface,
-  input: { goal: string; success?: string; maxSteps: number; udid?: string; model: string; jevKey?: string },
-): Promise<{ ok: boolean; text: string }> {
+  input: {
+    goal: string
+    success?: string
+    maxSteps: number
+    udid?: string
+    model: string
+    jevKey?: string
+    /** The screen to start from (the last goal's final screen); else read now. */
+    startScreen?: string
+    /** Append the final screen to the text (the last goal of a list does). */
+    withScreen?: boolean
+  },
+): Promise<{ ok: boolean; text: string; screen: string; seconds: number }> {
   const started = Date.now()
   const useJev = input.model === 'jev'
   const claudeModel = useJev ? 'opus' : input.model
@@ -503,11 +583,16 @@ async function runGoal(
   let modelMs = 0
   let actMs = 0
 
-  const first = await callHelper($, 'GET', '/snapshot', { udid: input.udid })
-  if (!first.ok) return { ok: false, text: first.text }
-  let screen = splitScreen(first.text).screen
+  let screen = input.startScreen ?? ''
+  if (!screen) {
+    const first = await callHelper($, 'GET', '/snapshot', { udid: input.udid })
+    if (!first.ok) return { ok: false, text: first.text, screen: '', seconds: (Date.now() - started) / 1000 }
+    screen = splitScreen(first.text).screen
+  }
   let lastKey = ''
   let repeats = 0
+  const seen = new Map<string, number>() // screens visited in this goal, by content
+  let scrolledToEnd = false // the last action was a scroll that moved nothing
   let outcome: { ok: boolean; line: string } | undefined
 
   for (let step = 1; step <= input.maxSteps && !outcome; step++) {
@@ -519,8 +604,23 @@ async function runGoal(
       `Current screen:\n${screen}\n\nNext action (one JSON object):`
     let action: Action | undefined
     let reply = ''
-    if (useJev && input.jevKey) {
-      const d = await decideWithJev($, input.jevKey, input.goal, input.success ?? 'the goal is plainly done on screen', steps, screen)
+    // The screen without refs, so the same screen reads the same.
+    const fingerprint = screen.split('\n').slice(1).map(l => l.replace(/^e\d+ /, '')).join('\n')
+    seen.set(fingerprint, (seen.get(fingerprint) ?? 0) + 1)
+    const cycling = (seen.get(fingerprint) ?? 0) >= 3
+    if (useJev && input.jevKey && cycling) {
+      escalations++
+      log.push(`${step}. this screen was seen twice before in this goal; asking ${claudeModel}`)
+    } else if (useJev && input.jevKey) {
+      const d = await decideWithJev(
+        $,
+        input.jevKey,
+        input.goal,
+        input.success ?? 'the goal is plainly done on screen',
+        steps,
+        screen,
+        !scrolledToEnd,
+      )
       jevMs += d.ms
       jevTokens += d.tokens
       if (d.kind === 'done') {
@@ -555,7 +655,7 @@ async function runGoal(
       tokensOut += r.usage.output_tokens
       reply = r.text
       action = parseAction(r.text)
-      if (useJev && log.length && log[log.length - 1]!.startsWith(`${step}. jev`)) log[log.length - 1] += `, ${claudeModel} ${ms(Date.now() - t)}`
+      if (useJev && log.length && log[log.length - 1]!.startsWith(`${step}. `)) log[log.length - 1] += `, ${claudeModel} ${ms(Date.now() - t)}`
       else log.push(`${step}. model ${ms(Date.now() - t)}`)
     }
     if (outcome) break
@@ -609,6 +709,7 @@ async function runGoal(
     }
     actMs += Date.now() - t
     const changed = screen !== before
+    scrolledToEnd = action.action === 'scroll' && (!changed || /stopped moving/.test(note))
     const key = brief(action)
     repeats = key === lastKey && !changed ? repeats + 1 : 0
     lastKey = key
@@ -628,9 +729,16 @@ async function runGoal(
     `${claudeModel} ${(modelMs / 1000).toFixed(1)} s, act+settle ${(actMs / 1000).toFixed(1)} s); ` +
     (useJev ? `jev: ${jevTokens} tokens in, ${escalations} steps handed to ${claudeModel}; ` : '') +
     `${claudeModel}: ${tokensIn} tokens in, ${tokensOut} out.\n` +
-    `Steps:\n${log.join('\n')}\n\nFinal screen:\n${screen}\n`
-  return { ok: head.ok, text }
+    `Steps:\n${log.join('\n')}\n` +
+    (input.withScreen === false ? '' : `\nFinal screen:\n${screen}\n`)
+  return { ok: head.ok, text, screen, seconds: total / 1000 }
 }
+
+const SNAPRUN_PROMPT = `# Driving the iOS Simulator (Snaprun)
+- Hand Snaprun whole tasks. Each of your turns costs seconds; mcp__snaprun__ios_do reaches a goal in one call, running many actions itself. Put consecutive tasks in one call with \`goals\` (each with its own success condition), such as a whole test flow, instead of one call per task.
+- Read the screen with mcp__snaprun__ios_snapshot (compact text with refs) rather than screenshots.
+- Use the single-action tools (ios_tap, ios_type, ios_scroll, ios_swipe, ios_button, ios_app) only for a precise or risky step, or to recover after ios_do stops.
+- ios_do returns the final screen: check it before reporting that the task is done.`
 
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
@@ -681,18 +789,31 @@ export const register: Register = (on, options) => {
         'Reaches a goal on the iOS Simulator by itself: a decision model (Opus by default) reads the screen, ' +
         'picks one action at a time (tap, type, scroll, swipe, keys, buttons, launch, open_url) and Snaprun performs ' +
         'it and waits for the screen to settle, until the model sees the success condition, gives up, or max_steps ' +
-        'runs out. One call replaces a tool call per tap. Returns whether it succeeded, each step with its timing, ' +
+        'runs out. One call replaces a tool call per tap; give it the whole task, and several tasks at once with ' +
+        '`goals`. Returns whether it succeeded, each step with its timing, ' +
         'and the final screen: check that screen before relying on the result. Use the single-action tools for ' +
         'precise or risky steps.',
       inputSchema: {
         type: 'object',
         properties: {
           goal: { type: 'string', description: 'What to do, in plain words: "Turn on Dark Mode in Settings".' },
+          goals: {
+            type: 'array',
+            description:
+              'Several goals to reach in order in this one call, each from where the last ended (a test flow, a ' +
+              'setup sequence). The first goal not reached stops the list. Prefer this to separate calls: each ' +
+              'call costs you a turn.',
+            items: {
+              type: 'object',
+              properties: { goal: { type: 'string' }, success: { type: 'string' } },
+              required: ['goal'],
+            },
+          },
           success: {
             type: 'string',
             description: 'What the screen shows when it is done: "the Dark appearance is selected".',
           },
-          max_steps: { type: 'number', description: 'Most actions to take (default 12, at most 40).' },
+          max_steps: { type: 'number', description: 'Most actions per goal (default 12, at most 40).' },
           model: {
             type: 'string',
             description:
@@ -702,7 +823,6 @@ export const register: Register = (on, options) => {
           },
           ...udidProperty,
         },
-        required: ['goal'],
       },
       isDeferred: false,
     })
@@ -716,6 +836,15 @@ export const register: Register = (on, options) => {
     }
     return next(e)
   })
+
+  // Teach the model to hand Snaprun whole tasks: each of its own turns costs
+  // seconds, while ios_do runs many actions per call. Only when the tools are
+  // offered; appended as a session section, as the engine expects.
+  on('prompt.compose', async ($, e, next) => {
+    const composed = await next(e)
+    if (!e.tools.includes('mcp__snaprun__ios_do')) return composed
+    return { sections: [...composed.sections, { id: 'snaprun:ios', text: SNAPRUN_PROMPT, scope: 'session' as const }] }
+  }).catch(($, e, next) => next(e))
 
   on('tool.run', { tool: 'mcp__snaprun__devices' }, async $ => {
     const [ios, android] = await Promise.all([bootedSimulators($), androidDevices($)])
@@ -762,8 +891,30 @@ export const register: Register = (on, options) => {
 
   on('tool.run', { tool: 'mcp__snaprun__ios_do' }, async ($, e) => {
     const input: Record<string, unknown> = e
-    const goal = str(input.goal)
-    if (!goal) return { deny: 'Give a goal.' }
+    // One goal, or a list run in order in this one call: each starts from
+    // where the last ended, and the first one not reached stops the list.
+    const goals: { goal: string; success?: string }[] = []
+    // Arrives as an array, or as its JSON text from some callers.
+    let list: unknown = input.goals
+    if (typeof list === 'string') {
+      try {
+        list = JSON.parse(list)
+      } catch {
+        list = [list]
+      }
+    }
+    if (Array.isArray(list)) {
+      for (const g of list as unknown[]) {
+        if (typeof g === 'string' && g) goals.push({ goal: g })
+        else if (g && typeof g === 'object' && str((g as Record<string, unknown>).goal)) {
+          const r = g as Record<string, unknown>
+          goals.push({ goal: str(r.goal)!, success: str(r.success) })
+        }
+      }
+    }
+    const single = str(input.goal)
+    if (single) goals.unshift({ goal: single, success: str(input.success) })
+    if (goals.length === 0) return { deny: 'Give a goal, or goals.' }
     try {
       const model = str(input.model) ?? 'opus'
       const key = model === 'jev' ? await jevKey($, options) : undefined
@@ -773,17 +924,39 @@ export const register: Register = (on, options) => {
             'No TypeSafe API key: set the plugin option typesafe_api_key, the TYPESAFE_API_KEY environment variable, or put the key in ~/.config/snaprun/typesafe-key, then try again.',
         }
       }
-      const { ok, text } = await runGoal($, {
-        jevKey: key,
-        goal,
-        success: str(input.success),
-        maxSteps: Math.min(Math.max(Number(input.max_steps) || 12, 1), 40),
-        udid: str(input.udid),
-        model,
-      })
-      // A goal not reached is still a useful answer (the steps and the screen),
-      // so it is a result, not an error.
-      return { result: ok ? text : `NOT DONE. ${text}` }
+      const maxSteps = Math.min(Math.max(Number(input.max_steps) || 12, 1), 40)
+      if (goals.length === 1) {
+        const { ok, text } = await runGoal($, { jevKey: key, ...goals[0]!, maxSteps, udid: str(input.udid), model })
+        // A goal not reached is still a useful answer (the steps and the
+        // screen), so it is a result, not an error.
+        return { result: ok ? text : `NOT DONE. ${text}` }
+      }
+      const parts: string[] = []
+      let screen: string | undefined
+      let done = 0
+      let seconds = 0
+      for (const [i, g] of goals.entries()) {
+        const last = i === goals.length - 1
+        const r = await runGoal($, {
+          jevKey: key,
+          ...g,
+          maxSteps,
+          udid: str(input.udid),
+          model,
+          startScreen: screen,
+          withScreen: false,
+        })
+        screen = r.screen
+        seconds += r.seconds
+        parts.push(`Goal ${i + 1}/${goals.length}: ${g.goal}\n${r.ok ? '' : 'NOT DONE. '}${r.text}`)
+        if (!r.ok) {
+          if (!last) parts.push(`Stopped: goals ${i + 2}–${goals.length} were not tried.`)
+          break
+        }
+        done++
+      }
+      const head = `${done} of ${goals.length} goals done in ${seconds.toFixed(1)} s.`
+      return { result: `${done === goals.length ? '' : 'NOT DONE. '}${head}\n\n${parts.join('\n')}\nFinal screen:\n${screen ?? ''}\n` }
     } catch (error) {
       $.ui.status(undefined)
       return { deny: String(error instanceof Error ? error.message : error) }

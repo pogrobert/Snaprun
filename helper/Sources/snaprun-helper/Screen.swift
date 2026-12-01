@@ -23,6 +23,8 @@ struct Screen {
   let items: [Item]
   let total: Int
   let readMs: Double
+  /// "keyboard up …" when the on-screen keyboard's keys were left out.
+  var keyboard: String? = nil
 
   /// What changes when the screen changes: roles, labels, values and frames.
   var signature: String {
@@ -77,8 +79,23 @@ final class RefTable {
 
   func makeScreen(_ elements: [SBElement], size: CGSize, readMs: Double) -> Screen {
     let app = elements.first(where: { $0.depth == 0 })?.label ?? "?"
+    // The on-screen keyboard is ~30 plain buttons ("q", "shift", "space").
+    // Listed, it buries the screen and invites tapping keys one by one; typing
+    // goes through ios_type. Found by its shape: buttons with the keyboard's
+    // ids plus 10 or more one-character buttons. Its return key stays listed.
+    let keyIds: Set<String> = ["shift", "delete", "space", "more"]
+    let oneChar = elements.filter { $0.role == "AXButton" && ($0.label?.count ?? 0) == 1 }
+    let hasKeyIds = elements.contains { keyIds.contains($0.identifier ?? "") }
+    var keyboardTop: CGFloat? = nil
+    if hasKeyIds && oneChar.count >= 10 {
+      keyboardTop = oneChar.map { $0.frame.minY }.min()
+    }
+    var hiddenKeys = 0
     var seen: [String: Int] = [:]
     var items: [Item] = []
+    // Some trees list the same element twice (MapKit's pins, once per layer):
+    // the same role, label, value and frame is listed once.
+    var listed = Set<String>()
     let bounds = CGRect(origin: .zero, size: size)
     for e in elements where e.depth > 0 {
       // Skip containers that say nothing: no label, value or identifier.
@@ -88,13 +105,27 @@ final class RefTable {
       // the pixels have settled. It carries no role a person could act on.
       if e.role == "AXGenericElement" && e.label == nil && e.value == nil { continue }
       if e.frame.width <= 0 || e.frame.height <= 0 { continue }
+      if let top = keyboardTop, e.frame.minY >= top - 1, e.role == "AXButton" || e.role == "AXKey" {
+        let returnKeys: Set<String> = ["return", "search", "go", "done", "send", "next", "join", "continue", "route"]
+        if !returnKeys.contains((e.label ?? "").lowercased()) {
+          hiddenKeys += 1
+          continue
+        }
+      }
+      let f = e.frame
+      let same = "\(e.role)|\(e.label ?? "")|\(e.value ?? "")|\(Int(f.minX)),\(Int(f.minY)),\(Int(f.width)),\(Int(f.height))"
+      if !listed.insert(same).inserted { continue }
       let base = "\(e.role)|\(e.label ?? "")|\(e.identifier ?? "")"
       let n = seen[base, default: 0]
       seen[base] = n + 1
       let ref = ref(for: "\(base)|\(n)")
       items.append(Item(ref: ref, element: e, offscreen: !bounds.intersects(e.frame)))
     }
-    return Screen(app: app, items: items, total: elements.count, readMs: readMs)
+    var screen = Screen(app: app, items: items, total: elements.count, readMs: readMs)
+    if hiddenKeys > 0, let top = keyboardTop {
+      screen.keyboard = "keyboard up from y=\(Int(top)) (\(hiddenKeys) keys not listed; type with ios_type)"
+    }
+    return screen
   }
 }
 
@@ -123,6 +154,7 @@ func describe(_ item: Item) -> String {
 
 func render(_ screen: Screen) -> String {
   var out = "\(screen.app): \(screen.items.count) elements, read in \(Int(screen.readMs.rounded())) ms\n"
+  if let keyboard = screen.keyboard { out += "(\(keyboard))\n" }
   for item in screen.items { out += describe(item) + "\n" }
   return out
 }
