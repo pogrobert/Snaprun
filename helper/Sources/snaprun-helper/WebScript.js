@@ -11,9 +11,11 @@
 // (aria-labelledby, aria-label, <label>, alt, text, title, placeholder).
 (() => {
   // Bump with every change: a page holding an older copy gets this one.
-  const VERSION = 9;
+  const VERSION = 11;
   if (window.__snaprun && window.__snaprun.version === VERSION) return;
-  const S = (window.__snaprun = { version: VERSION, els: [], last: performance.now() });
+  // loadId: a new one per document, so the mod knows when a page has loaded since its last screenshot.
+  const S = (window.__snaprun = { version: VERSION, els: [], last: performance.now(), loadId: Math.random().toString(36).slice(2, 9) });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   // Whitespace collapsed; zero-width characters (Meta names icon buttons "\u200b") dropped.
   const flat = (s) => (s || '').replace(/[\u200b-\u200d\u2060\ufeff]/g, '').replace(/\s+/g, ' ').trim();
   const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
@@ -318,7 +320,7 @@
     }
     rows.sort((a, b) => (Math.abs(a[6] - b[6]) < 4 ? a[5] - b[5] : a[6] - b[6]));
     const de = document.documentElement;
-    return { url: location.href, title: document.title, rows, above, below, covered, frames, vw, vh, modal: !!modal,
+    return { url: location.href, title: document.title, rows, above, below, covered, frames, vw, vh, modal: !!modal, load: S.loadId,
       scrollY: Math.round(scrollY), scrollH: Math.round(de.scrollHeight), ms: performance.now() - t0 };
   };
 
@@ -483,6 +485,216 @@
     for (const type of ['keydown', 'keyup']) (a || document.body).dispatchEvent(new KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, composed: true }));
     if (a && a.blur) a.blur();
     return 'dismissed';
+  };
+
+  // ---- Acting inside the page (through the extension or the pane) ----------
+  //
+  // A round trip through the extension costs ~160 ms and an action ~1 s, so
+  // runs of steps that need no real input execute here, back to back, each
+  // checked: a synthetic pointer sequence for clicks, the browser's own
+  // insertText for typing (editors treat it as typing), a typeahead pick.
+  // Uploads and the final Post/Schedule click stay real input (the mod's).
+
+  // Just before a real click at (x, y) on element i: stop the batch if the
+  // element moved or something covers it, so no click lands on a stale spot.
+  S.guard = (i, x, y) => {
+    const el = S.els[i];
+    if (!el || !el.isConnected) throw new Error('MOVED: gone');
+    const box = frameBox(el.ownerDocument);
+    const part = visiblePart(el.getBoundingClientRect(), box);
+    if (!part) throw new Error('MOVED: off screen');
+    const cx = (part.l + part.r) / 2, cy = (part.t + part.b) / 2;
+    if (Math.abs(cx - x) > 3 || Math.abs(cy - y) > 3) throw new Error('MOVED: now at ' + Math.round(cx) + ',' + Math.round(cy));
+    if (coverOf(el, part, box)) throw new Error('MOVED: covered');
+    return 'ok';
+  };
+
+  // The element a target names: {index} from the last read, or {role, name}
+  // matched as the mod does (controls first; exact name or id, then prefix, then part).
+  S.locate = (spec) => {
+    if (spec && typeof spec.index === 'number' && !spec.role && !spec.name) {
+      const el = S.els[spec.index];
+      return el && el.isConnected ? el : null;
+    }
+    const rows = S.snapshot(150).rows;
+    const want = flat(spec.name || '').toLowerCase();
+    const label = (r) => (r[2] || '').toLowerCase();
+    const control = (r) => !['heading', 'text', 'alert', 'dialog'].includes(r[1]);
+    const byRole = rows.filter((r) => !spec.role || r[1] === spec.role);
+    for (const pool of spec.role ? [byRole] : [byRole.filter(control), byRole]) {
+      const hit = pool.find((r) => label(r) === want || (r[4] || '').toLowerCase() === want) ||
+        pool.find((r) => label(r).startsWith(want)) ||
+        pool.find((r) => label(r).includes(want) || (r[3] || '').toLowerCase() === want);
+      if (hit) return S.els[hit[0]];
+    }
+    return null;
+  };
+
+  S.waitFor = async (fn, ms) => {
+    const t0 = performance.now();
+    for (;;) {
+      const v = fn();
+      if (v) return v;
+      if (performance.now() - t0 > ms) return null;
+      await sleep(80);
+    }
+  };
+
+  // What a click can change: DOM, address, focus, the element's own state.
+  const signature = (el) => {
+    const a = deepActive();
+    return [S.last, location.href, a ? a.tagName + '#' + a.id : '', el.isConnected, el.checked,
+      el.getAttribute('aria-expanded'), el.getAttribute('aria-checked'), el.getAttribute('aria-selected'), el.getAttribute('aria-pressed')].join('|');
+  };
+
+  // A synthetic click: the pointer and mouse sequence at the element's
+  // visible center, then click(). 'no-effect' when nothing changed, so the
+  // mod can fall back to a real click.
+  S.press = async (el) => {
+    const doc = el.ownerDocument, W = doc.defaultView;
+    let box = frameBox(doc);
+    let part = visiblePart(el.getBoundingClientRect(), box);
+    if (!part) {
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      box = frameBox(doc);
+      part = visiblePart(el.getBoundingClientRect(), box);
+      if (!part) return 'offscreen';
+    }
+    if (coverOf(el, part, box)) return 'covered';
+    const before = signature(el);
+    const x = (part.l + part.r) / 2 - box.x, y = (part.t + part.b) / 2 - box.y;
+    const base = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, view: W, button: 0 };
+    const ptr = { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+    el.dispatchEvent(new W.PointerEvent('pointerover', ptr));
+    el.dispatchEvent(new W.MouseEvent('mouseover', base));
+    el.dispatchEvent(new W.PointerEvent('pointerdown', { ...ptr, buttons: 1 }));
+    el.dispatchEvent(new W.MouseEvent('mousedown', { ...base, buttons: 1 }));
+    if (el.focus) el.focus({ preventScroll: true });
+    el.dispatchEvent(new W.PointerEvent('pointerup', ptr));
+    el.dispatchEvent(new W.MouseEvent('mouseup', base));
+    el.click();
+    const t0 = performance.now();
+    while (performance.now() - t0 < 300) {
+      if (signature(el) !== before) return 'ok';
+      await sleep(25);
+    }
+    return signature(el) !== before ? 'ok' : 'no-effect';
+  };
+
+  // Typing with the browser's insertText command (input events editors accept),
+  // over the old text when clear. 'failed' when the text did not land.
+  S.insert = async (el, text, clear) => {
+    if (deepActive() !== el && el.focus) el.focus({ preventScroll: true });
+    const doc = el.ownerDocument;
+    const field = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
+    try {
+      if (field) {
+        if (clear) el.select(); else el.setSelectionRange(el.value.length, el.value.length);
+      } else if (el.isContentEditable) {
+        const range = doc.createRange();
+        range.selectNodeContents(el);
+        if (!clear) range.collapse(false);
+        const sel = doc.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } catch (e) {}
+    const ok = text ? doc.execCommand('insertText', false, text) : doc.execCommand('delete');
+    await sleep(0);
+    const now = field ? el.value : el.innerText || '';
+    const want = flat(text).slice(0, 30);
+    return ok && (!want || flat(now).includes(want)) ? 'ok' : 'failed';
+  };
+
+  // The option a typeahead shows for item: exact name or id (a country code)
+  // first, then a name starting with it; options over other clickable rows.
+  const optionFor = (item, field) => {
+    const want = flat(item).toLowerCase();
+    const rows = S.snapshot(150).rows.filter((r) => S.els[r[0]] !== field && !(r[9] || '').includes('disabled'));
+    const roles = ['option', 'menuitem', 'checkbox', 'radio', 'cell', 'link', 'button'];
+    const label = (r) => (r[2] || '').toLowerCase();
+    for (const match of [(r) => label(r) === want || (r[4] || '').toLowerCase() === want, (r) => label(r).startsWith(want)]) {
+      for (const role of roles) {
+        const hit = rows.find((r) => r[1] === role && match(r));
+        if (hit) return S.els[hit[0]];
+      }
+    }
+    return null;
+  };
+
+  // Runs steps here, back to back: {op: click|type|pick|wait_for|expect|dismiss|scroll_to}.
+  // Stops at the first that fails, with why; progress goes to sessionStorage
+  // so a step that navigated away can be counted as done.
+  S.run = async (steps, quiet, cap) => {
+    const ms = [];
+    const details = {};
+    const mark = (i, phase) => { try { sessionStorage.setItem('snaprun-run', JSON.stringify({ i, phase })); } catch (e) {} };
+    for (let i = 0; i < steps.length; i++) {
+      const st = steps[i];
+      const t0 = performance.now();
+      mark(i, 'start');
+      let res = 'ok';
+      let detail;
+      const find = (spec) => S.waitFor(() => S.locate(spec), 3000);
+      if (st.op === 'click') {
+        const el = await find(st.target);
+        res = el ? await S.press(el) : 'missing';
+      } else if (st.op === 'type') {
+        const el = st.target ? await find(st.target) : deepActive();
+        if (!el) res = 'missing';
+        else res = await S.insert(el, st.text || '', st.clear !== false);
+      } else if (st.op === 'pick') {
+        const picked = [], missed = [];
+        for (const item of st.items || []) {
+          const field = await find(st.target);
+          if (!field) { res = 'missing'; break; }
+          if (deepActive() !== field) await S.press(field);
+          const typed = await S.insert(field, item, true);
+          if (typed !== 'ok') { res = 'type-failed'; break; }
+          await sleep(50);
+          const opt = await S.waitFor(() => (S.busy() ? null : optionFor(item, field)), 5000);
+          if (!opt) { missed.push(item + ': no option'); continue; }
+          const pressed = await S.press(opt);
+          if (pressed !== 'ok') { missed.push(item + ': ' + pressed); continue; }
+          picked.push(item);
+          await S.settle(quiet, 1500);
+        }
+        detail = { picked: picked.length, missed };
+        if (res === 'ok' && picked.length === 0 && missed.length) res = 'no-pick';
+      } else if (st.op === 'wait_for' || st.op === 'expect') {
+        const want = flat(st.text || '').toLowerCase();
+        const seen = await S.waitFor(() => flat(document.body ? document.body.innerText : '').toLowerCase().includes(want), st.op === 'expect' ? 1000 : st.timeout || 8000);
+        res = seen ? 'ok' : 'not-shown';
+      } else if (st.op === 'key') {
+        // A synthetic key on the focused element; 'no-effect' sends the mod to a real key press.
+        const el = deepActive() || document.body;
+        const KEYS = { return: ['Enter', 13], enter: ['Enter', 13], tab: ['Tab', 9], escape: ['Escape', 27], up: ['ArrowUp', 38], down: ['ArrowDown', 40],
+          left: ['ArrowLeft', 37], right: ['ArrowRight', 39], space: [' ', 32], home: ['Home', 36], end: ['End', 35], page_up: ['PageUp', 33], page_down: ['PageDown', 34] };
+        const k = KEYS[(st.name || '').toLowerCase()];
+        if (!k) res = 'no-effect';
+        else {
+          const before = signature(el);
+          const W = el.ownerDocument.defaultView;
+          const init = { key: k[0], code: k[0] === ' ' ? 'Space' : k[0], keyCode: k[1], which: k[1], bubbles: true, cancelable: true, composed: true };
+          el.dispatchEvent(new W.KeyboardEvent('keydown', init));
+          el.dispatchEvent(new W.KeyboardEvent('keyup', init));
+          await sleep(30);
+          res = signature(el) !== before ? 'ok' : 'no-effect';
+        }
+      } else if (st.op === 'dismiss') {
+        S.dismiss();
+      } else if (st.op === 'scroll_to') {
+        res = S.find(st.text || '', true) === 'none' ? 'not-found' : 'ok';
+      } else {
+        res = 'unknown-op';
+      }
+      if (detail) details[i] = detail;
+      if (res !== 'ok') return { done: i, failed: i, why: res, ms, details };
+      if (st.op !== 'wait_for' && st.op !== 'expect') await S.settle(quiet, cap);
+      ms.push(Math.round(performance.now() - t0));
+      mark(i, 'done');
+    }
+    return { done: steps.length, ms, details };
   };
 
   // Settle state: ms since the last DOM change or scroll, finite animations running, busy.

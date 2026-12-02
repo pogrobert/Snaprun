@@ -1298,6 +1298,8 @@ type PageData = {
   partial?: { got: number; total: number }
   /** Rows lost to pieces the extension withheld. */
   withheld?: number
+  /** The page script's id for this document. */
+  load?: string
 }
 
 type ViaState = {
@@ -1314,6 +1316,12 @@ type ViaState = {
   frames: Map<string, { w: number; h: number }>
   /** The address of the last read. */
   url?: string
+  /** The page script's id for the current document, and the document and
+   * page size of our last screenshot: the extension drops clicks in a tab
+   * until it has had a screenshot since its page loaded. */
+  loadId?: string
+  shotLoad?: string
+  shotSize?: string
 }
 
 const viaState: Record<Via, ViaState> = {
@@ -1553,6 +1561,7 @@ function viaListing(via: Via, d: PageData): string {
   const s = viaState[via]
   s.vw = d.vw
   s.url = d.url
+  if (d.load) s.loadId = d.load
   s.vh = d.vh
   const seen = new Map<string, number>()
   s.rows = d.rows.map(r => {
@@ -1667,6 +1676,16 @@ function viaRow(via: Via, ref: string | undefined): WebRow | string {
   return row ?? `${ref} is not on the page as last read. Read it with web_snapshot.`
 }
 
+/** The center of a row's visible part, in page (CSS) pixels, as of the last read. */
+function viaPoint(via: Via, row: WebRow): [number, number] {
+  const s = viaState[via]
+  const l = Math.max(row.x, 0)
+  const r = Math.min(row.x + row.w, s.vw || row.x + row.w)
+  const t = Math.max(row.y, 0)
+  const b = Math.min(row.y + row.h, s.vh || row.y + row.h)
+  return [Math.round((l + r) / 2), Math.round((t + b) / 2)]
+}
+
 const VIA_KEYS: Record<string, string> = {
   return: 'Enter', enter: 'Enter', tab: 'Tab', 'shift+tab': 'shift+Tab', escape: 'Escape', delete: 'Backspace',
   backspace: 'Backspace', forward_delete: 'Delete', space: 'space', up: 'ArrowUp', down: 'ArrowDown',
@@ -1757,8 +1776,16 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
   // The pane wants a fresh screenshot before a click by position; give it one and retry.
   const batch = async (items: { name: string; input: Record<string, unknown> }[]) => {
     const clicks = items.some(i => i.name === 'computer' && /click/.test(String(i.input.action)))
-    if (clicks) items = [{ name: 'computer', input: { action: 'screenshot', scale: 0.1 } }, ...items]
+    // A screenshot only after a page load or a size change: it sets the click
+    // frame, and the extension drops clicks in a tab until it has had one.
+    const shot = clicks && (st.shotLoad !== st.loadId || st.shotSize !== sizeKey || !st.frames.has(sizeKey) || !st.loadId)
+    if (shot) items = [{ name: 'computer', input: { action: 'screenshot', scale: 0.1 } }, ...items]
+    const loadAtStart = st.loadId
     const r = await viaBatch($, via, items)
+    if (shot && r.ok) {
+      st.shotLoad = loadAtStart
+      st.shotSize = sizeKey
+    }
     // Keep the frame current; if it changed under this click (a resized
     // window), the hit check reports a miss.
     const f = frameOf(r.text)
@@ -1780,9 +1807,7 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
           return { ok: false, text: `${q.ref} is a native dropdown: choose an option with web_type, ref ${q.ref} and the option's text.` }
         if (NOT_CONTROLS.has(row.role) && q.force !== '1')
           return { ok: false, text: notControl(q.ref, row.role) }
-        const at = await freshPoint(q.ref, row)
-        if (typeof at === 'string') return { ok: false, text: at }
-        ;[x, y] = at
+        ;[x, y] = viaPoint(via, row)
         what = `${q.ref} ${row.role} "${clipText(row.name, 60)}"`
       } else if (q.x && q.y) {
         x = Number(q.x)
@@ -1791,10 +1816,19 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
       } else return { ok: false, text: 'Give ref (from web_snapshot) or both x and y.' }
       const row = q.ref ? viaRow(via, q.ref) : undefined
       const watch = row && typeof row !== 'string' ? [expect(row.index)] : []
-      return finish(
-        `Clicked ${what}`,
-        await batch([...watch, click(x, y, what, q.count === '2'), ...readItems(via, true, watch.length ? hitCheck : '')]),
-      )
+      // Just before the click, in the same batch: stop if the element moved or
+      // is covered (no separate round trip); only then place it again.
+      const guard = (gx: number, gy: number) =>
+        row && typeof row !== 'string' ? [js(`__snaprun.guard(${row.index}, ${gx}, ${gy})`)] : []
+      let r = await batch([...guard(x, y), ...watch, click(x, y, what, q.count === '2'), ...readItems(via, true, watch.length ? hitCheck : '')])
+      // The extension reports a batch that stopped on an error as a normal result.
+      if (/MOVED:/.test(r.text) && row && typeof row !== 'string') {
+        const at = await freshPoint(q.ref!, row)
+        if (typeof at === 'string') return { ok: false, text: at }
+        ;[x, y] = at
+        r = await batch([...guard(x, y), ...watch, click(x, y, what, q.count === '2'), ...readItems(via, true, hitCheck)])
+      }
+      return finish(`Clicked ${what}`, r)
     }
     case '/web/type': {
       const text = q.text ?? ''
@@ -2120,7 +2154,28 @@ async function webPick(
   let screen = splitScreen(first.text).screen
   const picked: string[] = []
   const missed: string[] = []
-  for (const item of items) {
+  // Through the extension or the pane: type, wait and click inside the page,
+  // eight items per call. A page that ignores that falls back to real input.
+  const via: Via | undefined = (webBrowser === 'chrome' && !chromeDirect) || webBrowser === 'pane' ? (webBrowser as Via) : undefined
+  let rest = items
+  if (via) {
+    rest = []
+    for (let k = 0; k < items.length; k += 8) {
+      const chunk = items.slice(k, k + 8)
+      $.ui.status(`Snaprun: picking ${k + 1}–${k + chunk.length} of ${items.length} in the page`)
+      const run = await viaRun($, via, [{ op: 'pick', target: pageSpec(via, into), items: chunk }])
+      const d = typeof run === 'string' ? undefined : run.details?.[0]
+      if (typeof run === 'string' || (run.why && run.why !== 'no-pick') || !d) {
+        rest = items.slice(k) // the page script could not type here: real input from this item on
+        break
+      }
+      picked.push(...chunk.filter(item => !d.missed.some(m => m.startsWith(`${item}:`))))
+      missed.push(...d.missed)
+    }
+    const read = await viaRead($, via, true)
+    if (read.ok) screen = splitScreen(read.text).screen || read.text
+  }
+  for (const item of rest) {
     $.ui.status(`Snaprun: picking ${item} (${picked.length + missed.length + 1}/${items.length})`)
     const field = findTarget(screen, into)
     if (!field) {
@@ -2171,6 +2226,55 @@ function describeStep(step: StepSpec): string {
     .join(' ')
 }
 
+/** A target in the page script's terms: a ref's index from the last read, or role and name. */
+function pageSpec(via: Via, target: string): { index?: number; role?: string; name?: string } {
+  const t = target.trim()
+  if (/^e\d+$/.test(t)) {
+    const row = viaState[via].rows.find(r => r.ref === t)
+    return row ? { index: row.index } : { name: t }
+  }
+  const m = /^([a-z]+)\s+"(.+)"$/i.exec(t)
+  return m ? { role: m[1]!.toLowerCase(), name: m[2]! } : { name: t.replace(/^"|"$/g, '') }
+}
+
+type PageRun = { done: number; failed?: number; why?: string; ms?: number[]; details?: Record<string, { picked: number; missed: string[] }> }
+
+/** Runs page-script steps (WebScript.js run()) in one call through the
+ * extension or the pane. A step that loaded another page ends the call: it
+ * counts as done, by the progress the page script left in sessionStorage. */
+async function viaRun($: EngineInterface, via: Via, ops: Record<string, unknown>[]): Promise<PageRun | string> {
+  await getPageScript($)
+  // The script check rides in the same call; only a page without it costs a read first.
+  const code = `(window.__snaprun && __snaprun.version === ${scriptVersion}) ? JSON.stringify(await __snaprun.run(${JSON.stringify(ops)}, ${WEB_QUIET_MS}, 3000)) : 'NOSCRIPT'`
+  let r = await viaJs($, via, code)
+  if (!r.ok && /not allowed on chrome|regular web page/i.test(r.text)) return 'this tab shows a browser page: open a web page first'
+  if (r.ok && toolText(r.text).includes('NOSCRIPT')) {
+    const read = await viaRead($, via, true)
+    if (!read.ok) return read.text
+    r = await viaJs($, via, code)
+  }
+  const raw = toolText(r.text)
+  if (r.ok) {
+    try {
+      const v = JSON.parse(raw) as unknown
+      return (typeof v === 'string' ? JSON.parse(v) : v) as PageRun
+    } catch {}
+  }
+  // The page went away mid-run (a step navigated): find where it got to.
+  const read = await viaRead($, via, true)
+  if (!read.ok) return `the page changed during the steps and could not be read: ${read.text.slice(0, 200)}`
+  const p = await viaJs($, via, `sessionStorage.getItem('snaprun-run') || 'null'`)
+  try {
+    const v = JSON.parse(toolText(p.text)) as unknown
+    const progress = (typeof v === 'string' ? JSON.parse(v) : v) as { i: number; phase: string } | null
+    if (progress && typeof progress.i === 'number') return { done: progress.i + 1 }
+  } catch {}
+  return `the steps stopped without a result: ${raw.slice(0, 200)}`
+}
+
+/** Names of final, outward actions: always a real click, never in-page. */
+const FINAL_ACTION = /^(schedule|post|publish|share|send|submit|pay|buy|place order|delete|confirm)\b/i
+
 /** Runs written steps back to back, each checked; stops at the first that fails. */
 async function webSteps(
   $: EngineInterface,
@@ -2190,7 +2294,74 @@ async function webSteps(
     screen = w.screen
     return findTarget(screen, name)
   }
-  for (const [i, step] of steps.entries()) {
+  // Through the extension or the pane, runs of steps that need no real input
+  // go to the page script in one call each (~0.1–0.3 s a step instead of ~1 s).
+  const via: Via | undefined = (webBrowser === 'chrome' && !chromeDirect) || webBrowser === 'pane' ? (webBrowser as Via) : undefined
+  const pageOp = (step: StepSpec): Record<string, unknown> | undefined => {
+    if (!via) return undefined
+    const s = (k: string) => str(step[k])
+    if (s('click') && step.force !== true && step.trusted !== true && !FINAL_ACTION.test(pageSpec(via, s('click')!).name ?? ''))
+      return { op: 'click', target: pageSpec(via, s('click')!) }
+    if (step.type !== undefined && step.submit !== true && step.trusted !== true)
+      return { op: 'type', target: s('into') ? pageSpec(via, s('into')!) : undefined, text: s('type') ?? '', clear: step.clear !== false }
+    if (step.pick !== undefined && s('into')) {
+      const items = Array.isArray(step.pick) ? (step.pick as unknown[]).filter((x): x is string => typeof x === 'string') : s('pick') ? [s('pick')!] : []
+      return items.length <= 8 ? { op: 'pick', target: pageSpec(via, s('into')!), items } : undefined
+    }
+    if (s('wait_for')) return { op: 'wait_for', text: s('wait_for'), timeout: Number(step.timeout_ms) || 8000 }
+    if (s('expect')) return { op: 'expect', text: s('expect') }
+    if (s('key') && s('key')!.toLowerCase() !== 'dismiss') return { op: 'key', name: s('key') }
+    if (step.dismiss) return { op: 'dismiss' }
+    if (s('scroll_to')) return { op: 'scroll_to', text: s('scroll_to') }
+    return undefined
+  }
+  const fallbackWhy = new Set(['no-effect', 'failed', 'type-failed', 'covered', 'offscreen', 'no-pick'])
+  let forceReal = -1 // a step the page script could not do: run it with real input
+  let stale = false // in-page steps skipped reads: read before a real-input step
+  for (let i = 0; i < steps.length; ) {
+    if (via && i !== forceReal && pageOp(steps[i]!)) {
+      const start = i
+      const ops: Record<string, unknown>[] = []
+      while (i < steps.length && i !== forceReal && pageOp(steps[i]!) && ops.length < 12) ops.push(pageOp(steps[i++]!)!)
+      $.ui.status(`Snaprun: steps ${start + 1}–${i} in the page`)
+      const ts = Date.now()
+      const run = await viaRun($, via, ops)
+      if (typeof run === 'string') {
+        log.push(`${start + 1}. ${describeStep(steps[start]!)}: FAILED: ${run}`)
+        $.ui.status(undefined)
+        return { ok: false, text: `Stopped at step ${start + 1} of ${steps.length}.\n${log.join('\n')}\n\n${screen}\n`, done: start }
+      }
+      for (let k = 0; k < run.done; k++) {
+        const d = run.details?.[k]
+        log.push(`${start + k + 1}. ${describeStep(steps[start + k]!)}: ok in the page (${run.ms?.[k] ?? '?'} ms)${d ? `, picked ${d.picked}${d.missed.length ? `; not picked: ${d.missed.join('; ')}` : ''}` : ''}`)
+      }
+      if (run.failed !== undefined) {
+        const k = start + run.failed
+        if (run.why && fallbackWhy.has(run.why)) {
+          // Try that one step with real input, then go on in the page.
+          forceReal = k
+          i = k
+          log.push(`${k + 1}. ${describeStep(steps[k]!)}: ${run.why} in the page; trying real input`)
+          continue
+        }
+        const read = await viaRead($, via, false)
+        if (read.ok) screen = splitScreen(read.text).screen || read.text
+        log.push(`${k + 1}. ${describeStep(steps[k]!)}: FAILED in the page: ${run.why}`)
+        $.ui.status(undefined)
+        return { ok: false, text: `Stopped at step ${k + 1} of ${steps.length} after ${((Date.now() - t0) / 1000).toFixed(1)} s.\n${log.join('\n')}\n\n${screen}\n`, done: k }
+      }
+      i = start + run.done
+      stale = true
+      void ts
+      continue
+    }
+    const needsTarget = ['click', 'into', 'via'].some(k => str(steps[i]![k]))
+    if (via && stale && needsTarget) {
+      const read = await viaRead($, via, true)
+      if (read.ok) screen = splitScreen(read.text).screen || read.text
+      stale = false
+    }
+    const step = steps[i]!
     if (signal?.aborted) {
       log.push(`${i + 1}. not run: the call was cancelled`)
       return { ok: false, text: `Stopped at step ${i + 1}: cancelled.\n${log.join('\n')}\n\n${screen}\n`, done: i }
@@ -2253,6 +2424,12 @@ async function webSteps(
       }
     }
     log.push(`${i + 1}. ${what}: ok (${ms} ms)${parts.note && !/^Clicked|^Typed/.test(parts.note) ? ` ${firstLine(parts.note).slice(0, 120)}` : ''}`)
+    i++
+  }
+  // Through the extension the in-page steps skipped reads: read the page once at the end.
+  if (via) {
+    const read = await viaRead($, via, true)
+    if (read.ok) screen = read.text
   }
   $.ui.status(undefined)
   return {

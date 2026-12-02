@@ -143,6 +143,32 @@ Other fixes from the same run:
 - **`web_do` runs within a time budget** (`max_seconds`, default 150). It returns with the steps done so far, and stops when its call is cancelled.
 - **Reads through the extension ask for about as many pieces as the last read needed,** not always 14. A browser page such as the new-tab page fails at once instead of waiting 8 s.
 
+## Faster through the extension: steps inside the page (2026-12-02)
+
+Each round trip through Claude in Chrome costs ~160 ms, and an action that clicks and reads back costs ~1 s. So runs of steps that need no real input now run inside the page, in one extension call per run (`run()` in WebScript.js, called by `viaRun` in the mod):
+- **Clicks** are a synthetic pointer and mouse sequence at the element's visible center, then `click()`. The step checks that something changed: the DOM, the address, focus, or the element's checked, expanded or selected state.
+- **Typing** uses the browser's `insertText` command, which editors take as typing.
+- **Keys** are synthetic key events on the focused element.
+- **Typeahead picks** type, wait for the option, and click it.
+- **Waits and checks** look for text on the page.
+
+A step that has no effect falls back to real input for that one step. Uploads, and any click whose target is named like a final action (Schedule, Post, Publish, Share, Send, Submit, Pay, Buy, Delete, Confirm), always use real input. A step that loads another page ends the call and counts as done, from the progress the page script keeps in `sessionStorage`. `web_steps` reads the whole page only before a real-input step that needs a target, and once at the end.
+
+Single actions also got cheaper:
+- **The screenshot** that sets the click frame (and that the extension needs before it delivers clicks in a tab) is taken once per page load or size change, not before every click.
+- **The position check** runs in the same batch as the click (`guard()`), and stops the batch if the element moved or is covered. Only then is the element placed again and the click retried.
+
+Measured in the person's Chrome through the extension, on a local test page with a 400 ms typeahead:
+
+| | Before | After |
+|---|---|---|
+| 9-step test post (saved flow) | 9.5 s | 4.6 s; in-page steps ~0.1 s each, the final "Schedule post" click 0.8 s |
+| `web_pick`, 9 countries | ~2.8 s each | 5.8 s total, ~0.65 s each (0.4 s of it the page's own search) |
+| `web_click`, one control | ~1 s | 0.39 s with the page's first screenshot, 0.22 s after |
+| `web_click` on an element that moved since the read | a missed click | caught by the guard, placed again, clicked: 1.3 s |
+
+Unknown so far: whether Meta, LinkedIn, TikTok or YouTube ignore synthetic clicks in places. The fallback to real input covers a step that does nothing, but not a step that does something wrong.
+
 ## web_do runs (Opus deciding)
 
 - **The person's Chrome, through the extension:** two goals (open HN "new", then the first story's comments), 2 actions and 4 decisions, 6.4 s in all.
