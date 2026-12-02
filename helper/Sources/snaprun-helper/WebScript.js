@@ -11,7 +11,7 @@
 // (aria-labelledby, aria-label, <label>, alt, text, title, placeholder).
 (() => {
   // Bump with every change: a page holding an older copy gets this one.
-  const VERSION = 18;
+  const VERSION = 19;
   if (window.__snaprun && window.__snaprun.version === VERSION) return;
   // loadId: a new one per document, so the mod knows when a page has loaded since its last screenshot.
   const S = (window.__snaprun = { version: VERSION, els: [], last: performance.now(), loadId: Math.random().toString(36).slice(2, 9) });
@@ -151,10 +151,22 @@
   };
 
   // An unnamed toggle: the text of the row it sits in (TikTok's "Disclose").
+  // The text just before it first, and never a row that holds another toggle.
+  const TOGGLES = 'input[type=checkbox],input[type=radio],[role=switch],[role=checkbox],[role=radio]';
+  const others = (p, el) => [...p.querySelectorAll(TOGGLES)].some((o) => o !== el && !el.contains(o) && !o.contains(el));
   const rowText = (el) => {
     for (let p = el.parentElement, k = 0; p && k < 3; p = p.parentElement, k++) {
+      if (others(p, el)) break;
       const t = flat(p.innerText);
       if (t) return cut(t, 60);
+    }
+    // Rows that share a box with other toggles: the text just before this one.
+    for (let n = el, k = 0; n && k < 3; n = n.parentElement, k++) {
+      for (let s = n.previousElementSibling, m = 0; s && m < 3; s = s.previousElementSibling, m++) {
+        if (s.matches(TOGGLES) || s.querySelector(TOGGLES)) break;
+        const t = flat(s.textContent);
+        if (t) return cut(t, 60);
+      }
     }
     return '';
   };
@@ -168,7 +180,16 @@
     const aria = el.getAttribute('aria-valuetext') || el.getAttribute('aria-valuenow');
     if ((t === 'INPUT' && !['checkbox', 'radio', 'submit', 'button', 'reset', 'image'].includes(el.type)) || t === 'TEXTAREA') return el.value || aria || '';
     if (role === 'textarea') return cut(flat(el.innerText), 200);
-    return el.getAttribute('aria-valuetext') || el.getAttribute('aria-valuenow') || '';
+    const av = el.getAttribute('aria-valuetext') || el.getAttribute('aria-valuenow');
+    if (av) return av;
+    // A dropdown named by aria (popup "Select date") shows its choice as text ("Dec 3, 2026").
+    if (role === 'popup' || (role === 'button' && el.hasAttribute('aria-haspopup'))) {
+      const by = el.getAttribute('aria-labelledby');
+      const named = flat(el.getAttribute('aria-label')) || (by ? byIds(el, by) : '');
+      const txt = flat(el.innerText);
+      if (named && txt && txt.toLowerCase() !== named.toLowerCase()) return cut(txt, 100);
+    }
+    return '';
   };
 
   const idOf = (el) => {
@@ -240,7 +261,17 @@
     const root = el.getRootNode();
     const cx = (part.l + part.r) / 2 - box.x, cy = (part.t + part.b) / 2 - box.y;
     const hit = (root.elementFromPoint ? root : el.ownerDocument).elementFromPoint(cx, cy);
-    if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return null;
+    if (!hit || hit === el || el.contains(hit)) return null;
+    if (hit.contains(el)) {
+      // What holds it answers at its center: it is there unless a box between them clips it away.
+      for (let p = el.parentElement; p && p !== hit; p = p.parentElement) {
+        const cs = getComputedStyle(p);
+        if (cs.overflowX === 'visible' && cs.overflowY === 'visible') continue;
+        const r = p.getBoundingClientRect();
+        if (cx < r.left || cx > r.right || cy < r.top || cy > r.bottom) return hit;
+      }
+      return null;
+    }
     if (el.labels && [...el.labels].some((l) => l.contains(hit))) return null;
     const lab = hit.closest && hit.closest('label');
     if (lab && lab.control === el) return null;
@@ -283,6 +314,7 @@
         if (r.width * r.height > vw * vh * 0.25) return;
       }
       if (!el.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true })) return;
+      if (el.closest('[inert]')) return;
       let r = el.getBoundingClientRect();
       let viaParent = false;
       // A hidden 0x0 checkbox or switch input behind a drawn track: the track stands in.
@@ -448,6 +480,7 @@
 
   // Focuses field i, selecting its text to replace it or putting the caret at the end.
   S.focus = (i, clear) => {
+    S.base();
     const el = S.els[i];
     if (!el || !el.isConnected) return 'gone';
     if (deepActive() !== el) el.focus();
@@ -467,8 +500,8 @@
   };
 
   // Picks the option of select i whose text (or value) matches.
-  S.choose = (i, text) => {
-    const el = S.els[i];
+  S.choose = (i, text) => chooseIn(S.els[i], text);
+  const chooseIn = (el, text) => {
     if (!el || el.tagName !== 'SELECT') return { error: 'not a select' };
     const want = flat(text).toLowerCase();
     const opts = [...el.options];
@@ -497,21 +530,82 @@
     return true;
   };
 
-  // What plain scrolling should move: the open panel's own scroller, else the page.
-  S.scroller = () => {
-    const modal = openModal();
-    if (modal) {
-      let best = null, area = 0;
-      for (const el of [modal, ...modal.querySelectorAll('*')]) {
-        if (el.scrollHeight <= el.clientHeight + 4) continue;
-        const o = getComputedStyle(el).overflowY;
-        if (o !== 'auto' && o !== 'scroll') continue;
-        const r = el.getBoundingClientRect();
-        if (r.width * r.height > area) { area = r.width * r.height; best = el; }
-      }
-      if (best) return best;
+  // Whether el scrolls on its own along an axis.
+  const scrolls = (el, horizontal) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (horizontal ? el.scrollWidth <= el.clientWidth + 4 : el.scrollHeight <= el.clientHeight + 4) return false;
+    if (el === document.scrollingElement || el === document.documentElement) {
+      const o = getComputedStyle(document.body || el)[horizontal ? 'overflowX' : 'overflowY'];
+      return o !== 'hidden' && getComputedStyle(el)[horizontal ? 'overflowX' : 'overflowY'] !== 'hidden';
     }
-    return document.scrollingElement || document.documentElement;
+    const o = getComputedStyle(el)[horizontal ? 'overflowX' : 'overflowY'];
+    return o === 'auto' || o === 'scroll' || o === 'overlay';
+  };
+  const up = (el) => el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
+  // The largest visible scroller inside root.
+  const largestScroller = (root, horizontal) => {
+    let best = null, area = 0;
+    for (const el of [root, ...root.querySelectorAll('*')]) {
+      if (!scrolls(el, horizontal)) continue;
+      const r = el.getBoundingClientRect();
+      const a = Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0)) * Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0));
+      if (a > area) { area = a; best = el; }
+    }
+    return best;
+  };
+  // What scrolling el should move: el itself, the panel that holds it, or the list inside it.
+  const scrollerOf = (el, horizontal) => {
+    for (let p = el; p && p !== document.body && p !== document.documentElement; p = up(p)) if (scrolls(p, horizontal)) return p;
+    return largestScroller(el, horizontal) || S.scroller(horizontal);
+  };
+  // What plain scrolling should move: the open panel's own scroller, an open
+  // list, the page when it scrolls, else the panel in the middle of the screen
+  // (app shells: Meta Business Suite, TikTok and YouTube Studio scroll a panel).
+  S.scroller = (horizontal) => {
+    const modal = openModal();
+    if (modal) { const m = largestScroller(modal, horizontal); if (m) return m; }
+    const opened = document.querySelector('[aria-expanded="true"]');
+    const controlled = opened && (opened.getAttribute('aria-controls') || opened.getAttribute('aria-owns'));
+    const lists = controlled ? [document.getElementById(controlled.split(/\s+/)[0])].filter(Boolean) : opened ? [...document.querySelectorAll('[role=listbox],[role=menu]')] : [];
+    for (const box of lists) {
+      if (box.checkVisibility() && box.getBoundingClientRect().height > 0) {
+        for (let p = box; p && p !== document.body; p = up(p)) if (scrolls(p, horizontal)) return p;
+        const inner = largestScroller(box, horizontal);
+        if (inner) return inner;
+      }
+    }
+    const doc = document.scrollingElement || document.documentElement;
+    if (scrolls(doc, horizontal)) return doc;
+    const mid = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+    for (let p = mid; p && p !== document.body && p !== document.documentElement; p = up(p)) if (scrolls(p, horizontal)) return p;
+    return largestScroller(document.body || doc, horizontal) || doc;
+  };
+  // One step (80% of the scroller) in a direction: 'moved' or 'no-move'.
+  S.scrollStep = (i, dir) => {
+    const horizontal = dir === 'left' || dir === 'right';
+    const el = i >= 0 && S.els[i] ? scrollerOf(S.els[i], horizontal) : S.scroller(horizontal);
+    const before = horizontal ? el.scrollLeft : el.scrollTop;
+    const size = el === document.scrollingElement || el === document.documentElement ? (horizontal ? innerWidth : innerHeight) : horizontal ? el.clientWidth : el.clientHeight;
+    const sign = dir === 'up' || dir === 'left' ? -1 : 1;
+    el.scrollBy({ [horizontal ? 'left' : 'top']: sign * 0.8 * size, behavior: 'instant' });
+    return (horizontal ? el.scrollLeft : el.scrollTop) !== before ? 'moved' : 'no-move';
+  };
+  // Scrolls until text shows, step by step through lists that load as they
+  // scroll (virtualised lists hold only the rows on screen): 'visible',
+  // 'scrolled' (jumped to it), or 'none' when the scroller reached its end.
+  // both: down to the end, then up from there (a step list doesn't say which way).
+  S.scrollUntil = async (text, down, i, both) => {
+    const t0 = performance.now();
+    for (const dir of both ? [true, false] : [down]) {
+      for (let k = 0; k < 400; k++) {
+        const f = S.find(text, dir);
+        if (f !== 'none') return f;
+        if (S.scrollStep(i === undefined ? -1 : i, dir ? 'down' : 'up') === 'no-move') break;
+        if (performance.now() - t0 > 20000) return 'cap';
+        await S.settle(40, 600);
+      }
+    }
+    return 'none';
   };
 
   // Text, labels, placeholders and alt text, through open shadow roots too
@@ -546,16 +640,30 @@
   // finished downloads have been quiet for `quiet` ms and no finite animation
   // runs (or after `cap`), or at once with 'leaving' when the page is
   // navigating to another document.
+  // A spinner or an upload's bar that was showing before the step (a video
+  // processing while the caption is typed) doesn't hold the step up, nor does
+  // an animation that started before it; animations alone wait at most 700 ms.
+  S.base = () => {
+    S.baseAt = performance.now();
+    S.busyBase = new Set(S.busyEls(true));
+    S.animBase = new Set(document.getAnimations());
+    return 'based';
+  };
   S.settle = async (quiet, cap) => {
     const t0 = performance.now();
+    const based = S.baseAt && t0 - S.baseAt < 10000;
+    const busySkip = based ? S.busyBase : null;
+    S.baseAt = 0;
     // Two frames first: the step's own effect gets painted.
     await frame();
     await frame();
     for (;;) {
       if (S.leaving) return 'leaving';
-      const [since, anim, busy] = S.quiet();
+      const [since, anim, busy] = S.quiet(based ? S.animBase : null, busySkip);
       const now = performance.now();
-      if (since >= quiet && anim === 0 && !busy && document.readyState !== 'loading') return 'quiet';
+      const animOk = anim === 0 || now - t0 > 700;
+      const busyOk = !busy;
+      if (since >= quiet && animOk && busyOk && document.readyState !== 'loading') return 'quiet';
       if (now - t0 >= cap) return busy ? 'still busy' : 'capped';
       await change(Math.max(10, Math.min(50, quiet - since)));
     }
@@ -572,7 +680,8 @@
     if (!el || !el.isConnected) return 'gone';
     const types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'];
     let block = false;
-    const cleanup = () => types.forEach((t) => removeEventListener(t, guardEvent, true));
+    const W = el.ownerDocument.defaultView || window;
+    const cleanup = () => types.forEach((t) => W.removeEventListener(t, guardEvent, true));
     const guardEvent = (e) => {
       if (e.type === 'pointerdown') on(e);
       if (block) { e.preventDefault(); e.stopImmediatePropagation(); }
@@ -583,15 +692,19 @@
       const t = path[0] || e.target;
       // An element that ignores the pointer (pointer-events: none) passes the
       // press to what encloses it: that counts only inside the target's box.
-      const r = el.getBoundingClientRect();
+      const r = shownRect(el);
       const inside = e.clientX >= r.left - 1 && e.clientX <= r.right + 1 && e.clientY >= r.top - 1 && e.clientY <= r.bottom + 1;
-      const ok = path.includes(el) || (inside && t && t.contains && t.contains(el)) || (el.labels && [...el.labels].some((l) => path.includes(l)));
+      // A hidden 0x0 input shown through its parent (a switch's track): a press on the track is on it.
+      const own = el.getBoundingClientRect();
+      const viaParent = own.width * own.height < 4 && inside && el.parentElement && path.includes(el.parentElement);
+      const ok = path.includes(el) || viaParent || (inside && t && t.contains && t.contains(el)) || (el.labels && [...el.labels].some((l) => path.includes(l)));
       const what = t && t.tagName ? t.tagName.toLowerCase() + (t.id ? '#' + t.id : '') + (flat(t.innerText || '') ? ' "' + cut(flat(t.innerText), 50) + '"' : '') : '?';
       block = !ok;
       S.hit = ok ? 'ok' : what + ' at ' + Math.round(e.clientX) + ',' + Math.round(e.clientY) + ' (blocked)';
     };
-    types.forEach((t) => addEventListener(t, guardEvent, true));
+    types.forEach((t) => W.addEventListener(t, guardEvent, true));
     setTimeout(cleanup, 3000);
+    S.base();
     return 'armed';
   };
 
@@ -607,7 +720,24 @@
     const part = visiblePart(r, { x: 0, y: 0, clip: { l: 0, t: 0, r: innerWidth, b: innerHeight } });
     return !!part && !coverOf(el, part, { x: 0, y: 0, clip: { l: 0, t: 0, r: innerWidth, b: innerHeight } });
   };
-  S.busy = () => {
+  // The busy indicators shown now (for a step's baseline).
+  let busyElsAt = 0, busyElsLast = [];
+  S.busyEls = (fresh) => {
+    // Walked at most every 100 ms while settling.
+    if (!fresh && performance.now() - busyElsAt < 100) return busyElsLast;
+    busyElsAt = performance.now();
+    const scope = openModal() || document;
+    const out = [];
+    for (const el of scope.querySelectorAll('[aria-busy="true"],[role=progressbar]')) {
+      if (el.getAttribute('role') === 'progressbar' && el.hasAttribute('aria-valuenow')) continue;
+      if (shownHere(el)) out.push(el);
+    }
+    const found = document.evaluate(".//*[not(*)][string-length(normalize-space(.)) < 20][starts-with(normalize-space(.), 'Loading') or starts-with(normalize-space(.), 'Searching')]", scope, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+    for (let i = 0; i < found.snapshotLength; i++) if (shownHere(found.snapshotItem(i))) out.push(found.snapshotItem(i));
+    busyElsLast = out;
+    return out;
+  };
+  S.busy = (fresh) => {
     const scope = openModal() || document;
     for (const el of scope.querySelectorAll('[aria-busy="true"],[role=progressbar]')) {
       if (el.getAttribute('role') === 'progressbar' && el.hasAttribute('aria-valuenow')) continue;
@@ -615,7 +745,7 @@
     }
     // The text check walks the scope: at most every 100 ms.
     const now = performance.now();
-    if (now - busyTick < 100) return S.lastBusy || false;
+    if (!fresh && now - busyTick < 100) return S.lastBusy || false;
     busyTick = now;
     S.lastBusy = false;
     const found = document.evaluate(".//*[not(*)][string-length(normalize-space(.)) < 20][starts-with(normalize-space(.), 'Loading') or starts-with(normalize-space(.), 'Searching')]", scope, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
@@ -627,11 +757,40 @@
 
   // Closes what is open (a dropdown, a menu) the way a person would: Escape
   // on the focused element, then focus moved away.
+  // What is open: expanded controls, shown lists and menus, dialogs.
+  const openThings = () => {
+    let n = 0;
+    for (const el of document.querySelectorAll('[aria-expanded="true"],[role=listbox],[role=menu],[role=dialog],[role=alertdialog],dialog[open],[popover]'))
+      if (el.checkVisibility() && el.getBoundingClientRect().height > 0 && (el.getAttribute('aria-expanded') === 'true' || el.tagName === 'DIALOG' || !el.hasAttribute('aria-expanded'))) n++;
+    return n;
+  };
+  S.openCount = openThings;
   S.dismiss = () => {
     const a = deepActive();
     for (const type of ['keydown', 'keyup']) (a || document.body).dispatchEvent(new KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, composed: true }));
     if (a && a.blur) a.blur();
     return 'dismissed';
+  };
+  // Escape and blur first; a popup that closes only on a press elsewhere
+  // (Meta's "Post to") gets one on the page's body, outside it.
+  // 'ok' when something closed, 'no-effect' (a modal <dialog> wants a real Escape).
+  S.dismissAll = async () => {
+    const before = openThings();
+    S.dismiss();
+    await frame(); await frame();
+    const dlg = [...document.querySelectorAll('dialog[open]')].filter((d) => d.matches(':modal')).pop();
+    if (before && openThings() >= before && dlg && dlg.requestClose) { dlg.requestClose(); await frame(); }
+    if (before && openThings() >= before) {
+      const b = document.body;
+      const base = { bubbles: true, cancelable: true, composed: true, clientX: 1, clientY: innerHeight - 1, view: window, button: 0 };
+      b.dispatchEvent(new PointerEvent('pointerdown', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 1 }));
+      b.dispatchEvent(new MouseEvent('mousedown', { ...base, buttons: 1 }));
+      b.dispatchEvent(new PointerEvent('pointerup', { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+      b.dispatchEvent(new MouseEvent('mouseup', base));
+      b.dispatchEvent(new MouseEvent('click', base));
+      await frame(); await frame();
+    }
+    return !before || openThings() < before ? 'ok' : 'no-effect';
   };
 
   // ---- Acting inside the page (through the extension or the pane) ----------
@@ -645,6 +804,7 @@
   // Just before a real click at (x, y) on element i: stop the batch if the
   // element moved or something covers it, so no click lands on a stale spot.
   S.guard = (i, x, y) => {
+    S.base();
     const el = S.els[i];
     if (!el || !el.isConnected) throw new Error('MOVED: gone');
     const box = frameBox(el.ownerDocument);
@@ -662,7 +822,7 @@
   // then exact ignoring case, then a prefix, then a part. Two different names
   // that both match only by ignoring case ("Acme", "acme") are
   // ambiguous: refused, not guessed.
-  const matchName = (cands, wantRaw) => {
+  const matchName = (cands, wantRaw, upTo) => {
     const want = flat(wantRaw || '');
     const lw = want.toLowerCase();
     const tiers = [
@@ -673,7 +833,7 @@
       (c) => c.name.includes(want),
       (c) => c.name.toLowerCase().includes(lw) || c.value.toLowerCase() === lw,
     ];
-    for (let t = 0; t < tiers.length; t++) {
+    for (let t = 0; t < (upTo || tiers.length); t++) {
       const hits = cands.filter(tiers[t]);
       if (!hits.length) continue;
       const names = [...new Set(hits.map((c) => c.name))];
@@ -687,7 +847,7 @@
   // A control found anywhere in the document, scrolled into view inside the
   // panel that holds it: targets in panels that scroll on their own (YouTube's
   // upload dialog, the Reel composer, a time list) are not on screen yet.
-  const locateAny = (spec) => {
+  const locateAny = (spec, upTo) => {
     const cands = [];
     const scan = (root) => {
       for (const el of root.querySelectorAll('*')) {
@@ -700,28 +860,41 @@
       }
     };
     scan(openModal() || document);
-    const m = matchName(cands, spec.name);
+    const m = matchName(cands, spec.name, upTo);
     if (!m.hit) return m.ambiguous ? m : null;
     m.hit.el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
     return m.hit.el;
   };
 
-  S.locate = (spec) => {
-    if (spec && typeof spec.index === 'number' && !spec.role && !spec.name) {
+  // onScreen: only what a read lists (the cheap check while waiting).
+  // An exact name anywhere (scrolled into view) wins over a near one on
+  // screen: "Next" below the fold over "Next steps" in view.
+  S.locate = (spec, onScreen) => {
+    if (spec && typeof spec.index === 'number') {
       const el = S.els[spec.index];
-      return el && el.isConnected ? el : null;
+      if (!spec.role && !spec.name) return el && el.isConnected ? el : null;
+      if (el && el.isConnected) {
+        let role = roleOf(el);
+        if (role === 'button?') role = 'button';
+        if (role === spec.role && flat(nameOf(el, role)) === flat(spec.name)) return el;
+      }
     }
     const snap = S.snapshot(150, true);
     const toCand = (r) => ({ row: r, name: r[2] || '', id: r[4] || '', value: r[3] || '' });
     const byRole = snap.rows.filter((r) => !spec.role || r[1] === spec.role).map(toCand);
-    for (const pool of spec.role ? [byRole] : [byRole.filter((c) => !NON_CONTROL.includes(c.row[1])), byRole]) {
-      const m = matchName(pool, spec.name);
-      if (m.ambiguous) { S.lastAmbiguous = m.ambiguous; return null; }
-      if (m.hit) return snap.els[m.hit.row[0]];
+    const pools = spec.role ? [byRole] : [byRole.filter((c) => !NON_CONTROL.includes(c.row[1])), byRole];
+    for (const upTo of [2, undefined]) {
+      for (const pool of pools) {
+        const m = matchName(pool, spec.name, upTo);
+        if (m.ambiguous) { S.lastAmbiguous = m.ambiguous; return null; }
+        if (m.hit) return snap.els[m.hit.row[0]];
+      }
+      if (onScreen) continue;
+      const any = locateAny(spec, upTo);
+      if (any && any.ambiguous) { S.lastAmbiguous = any.ambiguous; return null; }
+      if (any) return any;
     }
-    const any = locateAny(spec);
-    if (any && any.ambiguous) { S.lastAmbiguous = any.ambiguous; return null; }
-    return any;
+    return null;
   };
 
   // For the mod: bring a target that isn't on screen into view (see locateAny).
@@ -731,8 +904,10 @@
   };
 
   // Checks again on each change (at most once per 16 ms), not on a timer.
-  S.waitFor = async (fn, ms) => {
+  // gap: the least time between checks (a check that reads the page costs).
+  S.waitFor = async (fn, ms, gap) => {
     const t0 = performance.now();
+    const least = gap || 16;
     for (;;) {
       const v = fn();
       if (v) return v;
@@ -741,14 +916,27 @@
       const t = performance.now();
       await change(Math.min(left, 100));
       const spent = performance.now() - t;
-      if (spent < 16) await sleep(16 - spent);
+      if (spent < least) await sleep(Math.min(least - spent, Math.max(0, ms - (performance.now() - t0))));
     }
   };
 
   // What a click can change: DOM, address, focus, the element's own state.
-  const signature = (el) => {
+  // f: the focus before a press; the target taking focus is not an effect.
+  const focusKey = () => { const a = deepActive(); return a ? a.tagName + '#' + a.id : ''; };
+  // Fields' values: a click that only sets one (a calendar day into a date
+  // field) changes no DOM, but it did something.
+  const values = () => {
+    let h = 0;
+    for (const e of document.querySelectorAll('input,textarea,select')) {
+      const v = e.type === 'checkbox' || e.type === 'radio' ? (e.checked ? '1' : '0') : e.value || '';
+      for (let k = 0; k < v.length; k++) h = (h * 31 + v.charCodeAt(k)) | 0;
+      h = (h * 31 + 7) | 0;
+    }
+    return h;
+  };
+  const signature = (el, f) => {
     const a = deepActive();
-    return [S.last, location.href, a ? a.tagName + '#' + a.id : '', el.isConnected, el.checked,
+    return [S.last, location.href, values(), f !== undefined && a && (a === el || el.contains(a)) ? f : a ? a.tagName + '#' + a.id : '', el.isConnected, el.checked,
       el.getAttribute('aria-expanded'), el.getAttribute('aria-checked'), el.getAttribute('aria-selected'), el.getAttribute('aria-pressed')].join('|');
   };
 
@@ -765,25 +953,42 @@
       part = visiblePart(shownRect(el), box);
       if (!part) return 'offscreen';
     }
-    if (coverOf(el, part, box)) return 'covered';
-    const before = signature(el);
+    const cover = coverOf(el, part, box);
+    if (cover) return 'covered by ' + describe(cover);
     const x = (part.l + part.r) / 2 - box.x, y = (part.t + part.b) / 2 - box.y;
+    // The events go where a real pointer would: the innermost element under
+    // it (a handler on an inner span), as long as it is inside the target.
+    const root = el.getRootNode();
+    const under = (root.elementFromPoint ? root : doc).elementFromPoint(x, y);
+    const t = under && (under === el || el.contains(under)) ? under : el;
     const base = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, view: W, button: 0 };
     const ptr = { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true };
-    el.dispatchEvent(new W.PointerEvent('pointerover', ptr));
-    el.dispatchEvent(new W.MouseEvent('mouseover', base));
-    el.dispatchEvent(new W.PointerEvent('pointerdown', { ...ptr, buttons: 1 }));
-    el.dispatchEvent(new W.MouseEvent('mousedown', { ...base, buttons: 1 }));
-    if (el.focus) el.focus({ preventScroll: true });
-    el.dispatchEvent(new W.PointerEvent('pointerup', ptr));
-    el.dispatchEvent(new W.MouseEvent('mouseup', base));
-    el.click();
+    t.dispatchEvent(new W.PointerEvent('pointerover', ptr));
+    t.dispatchEvent(new W.MouseEvent('mouseover', base));
+    // Judged from here: hover effects don't count as the click's, nor does the focus it gives.
+    const f0 = focusKey();
+    const before = signature(el, f0);
+    t.dispatchEvent(new W.PointerEvent('pointerdown', { ...ptr, buttons: 1, pressure: 0.5 }));
+    // A page that cancels mousedown keeps focus where it is (a typeahead's list stays open).
+    const focusIt = t.dispatchEvent(new W.MouseEvent('mousedown', { ...base, buttons: 1 }));
+    if (focusIt && el.focus && deepActive() !== el && !el.contains(deepActive())) el.focus({ preventScroll: true });
+    t.dispatchEvent(new W.PointerEvent('pointerup', ptr));
+    t.dispatchEvent(new W.MouseEvent('mouseup', base));
+    if (t.click) t.click(); else t.dispatchEvent(new W.MouseEvent('click', base));
     const t0 = performance.now();
     while (performance.now() - t0 < 300) {
-      if (signature(el) !== before) return 'ok';
+      if (signature(el, f0) !== before) return 'ok';
       await sleep(25);
     }
-    return signature(el) !== before ? 'ok' : 'no-effect';
+    return signature(el, f0) !== before ? 'ok' : 'no-effect';
+  };
+  const describe = (n) => {
+    const role = roleOf(n);
+    const name = role && role !== 'button?' ? nameOf(n, role) : flat(n.innerText || '');
+    // What covers it is often inside a toast or banner: name that.
+    const box = n.closest && n.closest('[role=alert],[role=status],[role=dialog],[role=alertdialog],[aria-live]');
+    const where = box && box !== n ? ' in ' + (box.getAttribute('role') || 'a notice') + ' "' + cut(flat(box.innerText || ''), 60) + '"' : '';
+    return (role && role !== 'button?' ? role : (n.tagName || '').toLowerCase()) + (name ? ' "' + cut(name, 50) + '"' : '') + where;
   };
 
   // What a field shows now, against what was typed: 'ok', or what it shows.
@@ -791,6 +996,7 @@
   S.checkText = (i, text, clear) => {
     const el = i >= 0 ? S.els[i] : deepActive();
     if (!el || !el.isConnected) return 'ok';
+    S.noteTyped(el, text, clear);
     const field = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
     let shows = field ? el.value : (el.innerText || '');
     if (!shows && el.getAttribute) shows = el.getAttribute('aria-valuetext') || el.getAttribute('aria-valuenow') || '';
@@ -800,13 +1006,43 @@
     return 'shows "' + cut(a, 80) + '"';
   };
 
+  // What a field shows, flattened.
+  const shownText = (el) => flat(el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ? el.value : el.tagName === 'SELECT' ? (el.selectedOptions[0] ? el.selectedOptions[0].text : '') : el.innerText || '');
+  const sameText = (shows, text, clear) => {
+    const a = shows.normalize(), b = flat(text).normalize();
+    if (clear ? a === b : a.includes(b)) return true;
+    // Reformatted by the page: "5" as "5.00", a phone number with its spaces.
+    if (a && b && !isNaN(a) && !isNaN(b) && Number(a) === Number(b)) return true;
+    const da = a.replace(/\D/g, ''), db = b.replace(/\D/g, '');
+    return clear && db.length >= 6 && da === db && !/[a-z]/i.test(b);
+  };
   // After a repair: does the field named by spec show the text?
-  S.verifyTyped = (spec, text) => {
+  S.verifyTyped = (spec, text, clear) => {
     const el = S.locate(spec);
     if (!el) return 'missing';
-    const field = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
-    const shows = flat(field ? el.value : el.innerText || '');
-    return shows.includes(flat(text)) ? 'ok' : 'shows "' + cut(shows, 80) + '"';
+    const shows = shownText(el);
+    return sameText(shows, text, clear) ? 'ok' : 'shows "' + cut(shows, 80) + '"';
+  };
+  // Every field typed into, by element (a field named by its placeholder is
+  // renamed by the typing): text and whether it replaced the old text.
+  S.typed = new Map();
+  S.noteTyped = (el, text, clear) => { if (el && text) S.typed.set(el, { text, clear }); };
+  // At the end of a run: each [spec, text, clear] still shows its text?
+  // A field typed into earlier is checked as that element; one gone from the
+  // page is looked up by its spec. Returns the problems: [i, what it shows].
+  S.recheckTyped = (list) => {
+    const out = [];
+    list.forEach(([spec, text, clear], i) => {
+      const named = spec ? S.locate(spec) : null;
+      const typedHere = [...S.typed].filter(([e, v]) => v.text === text && e.isConnected).map(([e]) => e);
+      let el = typedHere.includes(named) ? named : typedHere.length === 1 ? typedHere[0] : typedHere.length ? typedHere[typedHere.length - 1] : named;
+      if (!el) { out.push([i, 'gone']); return; }
+      const shows = shownText(el);
+      // A dropdown's choice may be longer than what was asked ("2:00" chose "2:00 PM").
+      const ok = el.tagName === 'SELECT' ? shows.toLowerCase().includes(flat(text).toLowerCase()) : sameText(shows, text, clear);
+      if (!ok) out.push([i, 'shows "' + cut(shows, 80) + '"']);
+    });
+    return JSON.stringify(out);
   };
 
   // A field the page script must not type into: rich editors (contenteditable,
@@ -884,32 +1120,74 @@
   // Runs steps here, back to back: {op: click|type|pick|wait_for|expect|dismiss|scroll_to}.
   // Stops at the first that fails, with why; progress goes to sessionStorage
   // so a step that navigated away can be counted as done.
-  S.run = async (steps, quiet, cap) => {
+  // Text shown in another case only by CSS (text-transform): it is there as written.
+  const styledAs = (want) => {
+    const tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+      const p = n.parentElement;
+      if (!p || !flat(n.data).includes(want)) continue;
+      if (getComputedStyle(p).textTransform !== 'none' && p.checkVisibility()) return true;
+    }
+    return false;
+  };
+
+  // The run's progress and its result go to sessionStorage under the run's
+  // id, with this document's start time: when the mod loses the answer (a
+  // step navigated, or the extension timed out on a long wait), it can tell
+  // a step that left the page from one still running here.
+  S.run = async (steps, quiet, cap, id) => {
     const ms = [];
     const details = {};
-    const mark = (i, phase) => { try { sessionStorage.setItem('snaprun-run', JSON.stringify({ i, phase })); } catch (e) {} };
-    for (let i = 0; i < steps.length; i++) {
+    const doc = String(performance.timeOrigin);
+    const save = (v) => { try { sessionStorage.setItem('snaprun-run', JSON.stringify({ id, doc, ...v })); } catch (e) {} };
+    const mark = (i, phase) => save({ i, phase, op: steps[i] && steps[i].op });
+    const end = (r) => {
+      if (r.why) r.why = cut(r.why, 200);
+      for (const d of Object.values(r.details || {})) {
+        d.missedNames = d.missed.map((m) => m.split(':')[0]);
+        if (d.missed.length > 6) d.missed = [...d.missed.slice(0, 6).map((m) => cut(m, 70)), '…and ' + (d.missed.length - 6) + ' more'];
+        else d.missed = d.missed.map((m) => cut(m, 70));
+      }
+      save({ i: r.done, phase: 'end', res: r });
+      return r;
+    };
+    let i = 0;
+    try {
+    for (; i < steps.length; i++) {
       const st = steps[i];
       const t0 = performance.now();
       mark(i, 'start');
+      S.base();
       let res = 'ok';
       let detail;
       S.lastAmbiguous = null;
-      const find = (spec) => S.waitFor(() => S.locate(spec) || (S.lastAmbiguous ? 'AMBIG' : null), 3000).then((v) => (v === 'AMBIG' ? null : v));
+      // On screen first (cheap, checked as the page changes), then anywhere once.
+      const find = async (spec) => {
+        let v = S.locate(spec);
+        if (!v && !S.lastAmbiguous) v = await S.waitFor(() => S.locate(spec, true) || (S.lastAmbiguous ? 'AMBIG' : null), 3000, 120);
+        if (!v && !S.lastAmbiguous) v = S.locate(spec);
+        return v === 'AMBIG' ? null : v;
+      };
       if (st.op === 'click') {
         const el = await find(st.target);
         res = el ? await S.press(el) : 'missing';
       } else if (st.op === 'type') {
         const el = st.target ? await find(st.target) : deepActive();
         if (!el) res = 'missing';
-        else if (needsRealTyping(el)) res = 'needs-real';
+        else if (el.tagName === 'SELECT') {
+          // A native dropdown: choose the option (typing would go to whatever had focus).
+          const c = chooseIn(el, st.text || '');
+          res = c.error ? 'no-option: ' + c.error : 'ok';
+          if (!c.error) S.noteTyped(el, st.text || '', true);
+        } else if (needsRealTyping(el)) res = 'needs-real';
         else {
           res = await S.insert(el, st.text || '', st.clear !== false);
           // The app's own model may undo it a frame later: read it back.
           if (res === 'ok') {
             await frame();
-            const shown = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ? el.value : el.innerText || '';
-            if (st.clear !== false ? flat(shown) !== flat(st.text || '') : !flat(shown).includes(flat(st.text || ''))) res = 'failed';
+            const shown = shownText(el);
+            if (st.clear !== false ? shown !== flat(st.text || '') : !shown.includes(flat(st.text || ''))) res = 'failed';
+            else S.noteTyped(el, st.text || '', st.clear !== false);
           }
         }
       } else if (st.op === 'pick') {
@@ -942,18 +1220,24 @@
           picked.push(item);
           await S.settle(quiet, 1500);
         }
+        // An item with no option leaves its text in the field: clear it.
+        if (field && field.isConnected && missed.length && flat(field.value || '')) { await S.insert(field, '', true); }
         detail = { picked: picked.length, missed };
         if (res === 'ok' && picked.length === 0 && missed.length) res = 'no-pick';
       } else if (st.op === 'wait_for' || st.op === 'expect') {
-        // Case counts: "Post to Acme" is not "Post to acme".
+        // Case counts: "Post to Acme" is not "Post to acme"; but text styled
+        // uppercase ("SCHEDULE LATER") is still "Schedule later" in the page.
         const want = flat(st.text || '');
+        const lw = want.toLowerCase();
         // The page's text, or an element's name ("Uploaded cover image" is a button's label).
         let namesAt = 0;
         const seen = await S.waitFor(() => {
-          if (flat(document.body ? document.body.innerText : '').includes(want)) return true;
+          const shown = flat(document.body ? document.body.innerText : '');
+          if (shown.includes(want)) return true;
           const now = performance.now();
-          if (now - namesAt < 150) return false;
+          if (now - namesAt < 300) return false;
           namesAt = now;
+          if (shown.toLowerCase().includes(lw) && styledAs(want)) return true;
           return S.snapshot(150, true).rows.some((r) => (r[2] || '').includes(want) || (r[3] || '').includes(want));
         }, st.op === 'expect' ? 1000 : st.timeout || 8000);
         res = seen ? 'ok' : 'not-shown';
@@ -970,24 +1254,29 @@
           const init = { key: k[0], code: k[0] === ' ' ? 'Space' : k[0], keyCode: k[1], which: k[1], bubbles: true, cancelable: true, composed: true };
           el.dispatchEvent(new W.KeyboardEvent('keydown', init));
           el.dispatchEvent(new W.KeyboardEvent('keyup', init));
-          await sleep(30);
+          // Judged after the page reacted, so a key that worked is never sent twice.
+          await S.settle(quiet, 600);
           res = signature(el) !== before ? 'ok' : 'no-effect';
         }
       } else if (st.op === 'dismiss') {
-        S.dismiss();
+        res = await S.dismissAll();
       } else if (st.op === 'scroll_to') {
-        res = S.find(st.text || '', true) === 'none' ? 'not-found' : 'ok';
+        const f = await S.scrollUntil(st.text || '', true, -1, true);
+        res = f === 'none' ? 'not-found' : f === 'cap' ? 'not-found (still scrolling after 20 s)' : 'ok';
       } else {
         res = 'unknown-op';
       }
       if (detail) details[i] = detail;
       if (res === 'missing' && S.lastAmbiguous) res = 'ambiguous: ' + S.lastAmbiguous.join(' | ');
-      if (res !== 'ok') return { done: i, failed: i, why: res, ms, details };
+      if (res !== 'ok') return end({ done: i, failed: i, why: res, ms, details });
       if (st.op !== 'wait_for' && st.op !== 'expect') await S.settle(quiet, cap);
       ms.push(Math.round(performance.now() - t0));
       mark(i, 'done');
     }
-    return { done: steps.length, ms, details };
+    } catch (e) {
+      return end({ done: i, failed: i, why: 'error: ' + cut(String(e && e.message || e), 120), ms, details });
+    }
+    return end({ done: steps.length, ms, details });
   };
 
   // Uploads: clear old marks, and with no button to click, mark the file
@@ -1054,14 +1343,23 @@
   };
 
   // Settle state: ms since the last DOM change or scroll, finite animations running, busy.
-  S.quiet = () => {
+  // Only animations on screen count (inside the open modal when there is
+  // one), and none from `skip` (running before the step).
+  S.quiet = (skip, busySkip) => {
     let anim = 0;
+    const modal = openModal();
     for (const a of document.getAnimations()) {
-      if (a.playState !== 'running') continue;
+      if (a.playState !== 'running' || (skip && skip.has(a))) continue;
       const timing = a.effect && a.effect.getComputedTiming ? a.effect.getComputedTiming() : null;
       if (timing && timing.iterations === Infinity) continue;
+      const t = a.effect && a.effect.target;
+      if (t && t.getBoundingClientRect) {
+        if (modal && !modal.contains(t)) continue;
+        const r = t.getBoundingClientRect();
+        if (r.width * r.height === 0 || r.bottom <= 0 || r.top >= innerHeight || r.right <= 0 || r.left >= innerWidth) continue;
+      }
       anim++;
     }
-    return [performance.now() - S.last, anim, S.busy() ? 1 : 0];
+    return [performance.now() - S.last, anim, (busySkip ? S.busyEls().some((e) => !busySkip.has(e)) : S.busy()) ? 1 : 0];
   };
 })()

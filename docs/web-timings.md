@@ -305,6 +305,42 @@ Left as they are:
 8. **Icon text is added to every choice,** whatever its name came from (also `aria-labelledby` and `aria-label`, `svg title`, `data-icon-name`).
 9. **Refs belong to the tab they were read in.** After switching tabs, read the page again, or target by role and name.
 
+## Review and test rounds (2026-12-02)
+
+Two reviewers read the code, and a tester drove the tools through the extension on local pages that copy the hard patterns: a Lexical-style editor, a React-tracked field, a typeahead whose options come 300 ms late, a virtualised list, a shadow-root dialog, a toast over a button, and a date field that shows one value and holds another. After the fixes, a second tester and a fresh reviewer checked them, and their findings were fixed too.
+
+- **Speed.** The 13-step test post through the extension went from 11.4–13.1 s to 8.0–8.2 s.
+  - Waiting for the page no longer runs to its 3 s cap because of a spinner, an upload bar or an animation that was already there before the step, or that is off screen. Animations alone hold a step for at most 700 ms.
+  - `web_steps` and `web_pick` no longer read the page before running in it.
+  - A target off screen inside a panel is brought into view first, not after 3 s of polling.
+  - Picks run 30 to a call.
+  - The tab check before each click is gone: a click that never reaches the page (Chrome shows another tab) is detected where it lands, and is then done inside the page. A refused AppleScript is remembered for a minute.
+  - The typed text is rechecked once for all fields.
+  - What no model can fix (a tab in the background) fails at once, without a repair.
+- **Wrong results that were reported as success.**
+  - Typing into a `<select>` in steps sent the text to the field focused before. It now chooses the option.
+  - An in-page run that lost its answer (a page change, or a long wait that timed out in the extension) counted the step under way as done. Runs now carry an id and store their result in the page; a step that left the page counts, a wait runs again, and a run still going is waited for.
+  - A click's effect is judged after the focus it gives, and field values count as an effect (a calendar day sets a date field without changing the DOM). Keys are judged after the page reacted, so a key that worked is never sent twice.
+  - `dismiss` says whether something closed. Popups that close on a press elsewhere get one, and a modal `<dialog>` gets `requestClose()`.
+  - Scrolling moves the panel that actually scrolls (app shells scroll a panel, not the page), and says when nothing moved. `scroll_to` goes through virtualised lists in both directions.
+  - Rows clipped away by a scrolled box are no longer listed.
+  - A covered target says what covers it ("covered by alert \"Your draft was saved…\"").
+- **Safety.**
+  - A ref in steps is checked against the final-action rule by its role and name, and saved or recorded as role and name; flows never keep refs.
+  - Repairs that click a final action stop the run, and only a repair the model saw succeed rewrites a saved flow.
+  - `expect()` blocks a press that lands on a sibling.
+- **Names and values.**
+  - A dropdown named by aria shows its choice as its value (`popup "Select date" = "Dec 3, 2026"`).
+  - An unnamed switch takes its own row's text, never a row shared with another toggle.
+  - Text styled uppercase still matches `expect` and `wait_for`.
+  - Picks clear a leftover item that had no option.
+
+Not done:
+- the 45 s first navigation from the new-tab page;
+- Snaprun's own Chrome sends multi-line text into rich editors as one insert;
+- a role=dialog without aria-modal is not treated as modal;
+- recorded flows don't suggest vars for `expect` texts that hold a var's value.
+
 ## web_do runs (Opus deciding)
 
 - **The person's Chrome, through the extension:** two goals (open HN "new", then the first story's comments), 2 actions and 4 decisions, 6.4 s in all.

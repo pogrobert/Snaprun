@@ -524,6 +524,11 @@ const SNAPSHOT_PATH: Record<Platform, string> = { ios: '/snapshot', web: '/web/s
 
 type Action = { action: string } & Record<string, unknown>
 
+/** A listing without its header line (which carries the read's time): what the page shows. */
+function screenRows(screen: string): string {
+  return screen.split('\n').slice(1).join('\n')
+}
+
 /** Splits a helper reply into its notes and the screen listing after them. */
 function splitScreen(text: string): { note: string; screen: string } {
   const lines = text.split('\n')
@@ -1359,6 +1364,8 @@ type ViaState = {
   loadId?: string
   /** Chrome shows another tab: real input sent here misses. */
   hidden?: boolean
+  /** macOS refused AppleScript control of Chrome (-1743): when, so it isn't retried on every action. */
+  frontDeniedAt?: number
   /** When `hidden` was last checked against the extension's selected tab. */
   frontCheckedAt?: number
   shotLoad?: string
@@ -1593,6 +1600,8 @@ function parseTabs(via: Via, text: string): TabInfo[] {
  * AppleScript selects the tab that shows it (macOS asks once to allow
  * controlling Google Chrome). Real clicks and typing only reach that tab. */
 async function chromeFront($: EngineInterface): Promise<boolean> {
+  // macOS refused before: don't pay for it again on every action for a minute.
+  if (Date.now() - (viaState.chrome.frontDeniedAt ?? 0) < 60000) return false
   const marker = `snaprun-front-${Date.now().toString(36)}`
   const set = await viaJs($, 'chrome', `(() => { window.__snaprunTitle = document.title; document.title = ${JSON.stringify(marker)}; return 'set' })()`)
   if (!/set/.test(set.text)) return false
@@ -1619,8 +1628,26 @@ async function chromeFront($: EngineInterface): Promise<boolean> {
   if (ok) {
     viaState.chrome.hidden = false
     viaState.chrome.frontCheckedAt = Date.now()
-  }
+  } else if ((out ?? '').trim() !== 'none') viaState.chrome.frontDeniedAt = Date.now()
   return ok
+}
+
+/** Switches the tab Snaprun acts in; whether it is in front is learned again. */
+function setTab(via: Via, id: number | string | undefined) {
+  const s = viaState[via]
+  if (s.tab === id) return
+  s.tab = id
+  s.hidden = undefined
+  s.frontCheckedAt = undefined
+}
+
+/** Whether Chrome shows Snaprun's tab, asked of the extension (~150 ms). */
+async function checkFront($: EngineInterface): Promise<boolean> {
+  const ctx = await callTool($, 'mcp__claude-in-chrome__tabs_context_mcp', {})
+  const sel = /"selectedTabId"\s*:\s*(\d+)/.exec(ctx.text)?.[1]
+  viaState.chrome.hidden = sel !== undefined && Number(sel) !== viaState.chrome.tab
+  viaState.chrome.frontCheckedAt = Date.now()
+  return !viaState.chrome.hidden
 }
 
 /** The extension acts only in this session's tab group: pick (or make) a tab there. */
@@ -1630,7 +1657,7 @@ async function viaEnsureTab($: EngineInterface, via: Via): Promise<string | unde
   const ctx = await callTool($, 'mcp__claude-in-chrome__tabs_context_mcp', { createIfEmpty: true })
   if (!ctx.ok) return `Claude in Chrome: ${ctx.text}`
   const tab = parseTabs(via, ctx.text).at(-1)
-  s.tab = tab?.id
+  setTab(via, tab?.id)
   // A fresh tab shows the new-tab page, where no script runs: the first
   // navigation then uses the extension's own navigate, which waits for the
   // page's load event (the extension refuses about:blank as a starting page).
@@ -1790,7 +1817,7 @@ const VIA_KEYS: Record<string, string> = {
 async function viaRoute($: EngineInterface, via: Via, path: string, q: Query): Promise<{ ok: boolean; text: string }> {
   const r = await viaRouteOnce($, via, path, q)
   if (r.ok || !/not in Claude's tab group|No tab with id|tab was closed|Invalid tab/i.test(r.text)) return r
-  viaState[via].tab = undefined
+  setTab(via, undefined)
   return viaRouteOnce($, via, path, q)
 }
 
@@ -1801,13 +1828,17 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
   // Real input only lands in the tab Chrome shows. The page can't tell (the
   // extension makes every tab report itself visible), so ask the extension
   // which tab is selected, at most every 3 s.
+  // Clicks and typing are checked where they land (a press that never
+  // arrives means the tab is in the background); keys and drags can't be, so
+  // they ask first, as does anything while the tab is known to be behind.
   const realInput = ['/web/click', '/web/type', '/web/key', '/web/upload', '/web/drag'].includes(path)
-  if (via === 'chrome' && realInput && Date.now() - (viaState.chrome.frontCheckedAt ?? 0) > 3000) {
-    const ctx = await callTool($, 'mcp__claude-in-chrome__tabs_context_mcp', {})
-    const sel = /"selectedTabId"\s*:\s*(\d+)/.exec(ctx.text)?.[1]
-    viaState.chrome.hidden = sel !== undefined && Number(sel) !== viaState.chrome.tab
-    viaState.chrome.frontCheckedAt = Date.now()
-  }
+  const focusedRow = path === '/web/type' && q.ref ? viaRow(via, q.ref) : undefined
+  const blind =
+    path === '/web/key' ||
+    path === '/web/drag' ||
+    (path === '/web/click' && !q.ref) ||
+    (path === '/web/type' && (!q.ref || (typeof focusedRow !== 'string' && !!focusedRow?.states.split(' ').includes('focused'))))
+  if (via === 'chrome' && realInput && (blind || viaState.chrome.hidden) && Date.now() - (viaState.chrome.frontCheckedAt ?? 0) > 3000) await checkFront($)
   const t0 = Date.now()
   const settle = q.settle !== '0'
   const finish = async (what: string, batch: { ok: boolean; text: string }) => {
@@ -1823,6 +1854,8 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
     if (r.data?.extra?.startsWith('TEXT-MISMATCH')) {
       return { ok: false, text: `${what}, but ${r.data.extra.slice(14)}: the text did not land as typed. Check the field, or type it again.\n${r.text}` }
     }
+    // No press reached the page: Chrome shows another tab.
+    if (r.data?.extra?.startsWith('NOT-DELIVERED')) return { ok: false, text: `NOT-DELIVERED ${what}: the click never reached the page (Chrome shows another tab?).\n${r.text}` }
     // The click reached something other than its target: say so, as an error.
     if (r.data?.extra?.startsWith('MISSED')) {
       const blocked = /\(blocked\)/.test(r.data.extra)
@@ -1883,7 +1916,7 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
   }
   // Before a click on element i: watch where the press lands (WebScript.js expect()).
   const expect = (index: number) => js(`(window.__snaprun && __snaprun.expect) ? __snaprun.expect(${index}) : 'none'`)
-  const hitCheck = `if (__snaprun.hit && __snaprun.hit !== 'ok' && __snaprun.hit !== 'none') extra = 'MISSED: landed on ' + __snaprun.hit;`
+  const hitCheck = `if (__snaprun.hit === 'none') extra = 'NOT-DELIVERED'; else if (__snaprun.hit && __snaprun.hit !== 'ok') extra = 'MISSED: landed on ' + __snaprun.hit;`
   const key = (name: string) => {
     const k = VIA_KEYS[name.toLowerCase()] ?? name
     return { name: 'computer', input: { action: 'key', text: k, action_summary: `Presses ${k}` } }
@@ -1942,12 +1975,21 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
           if (!(await chromeFront($))) return { ok: false, text: `${what}: this tab is in the background (Chrome shows another tab), where real clicks miss, and it could not be brought to the front (allow controlling Google Chrome in macOS Settings > Privacy > Automation). Switch to it in Chrome.` }
         }
       }
+      // In the page itself, then the page read, in one call.
+      const pressInPage = async (): Promise<{ ok: boolean; text: string } | undefined> => {
+        // The ref as the last read has it (a read since may have renumbered),
+        // and only while it is still the same control, never a final action.
+        const now = q.ref ? viaRow(via, q.ref) : undefined
+        if (!row || typeof row === 'string' || !now || typeof now === 'string') return undefined
+        if (now.role !== row.role || now.name !== row.name || isFinal(now.role, now.name)) return undefined
+        const pressed = await batch([js(`JSON.stringify(await __snaprun.run([{ op: 'click', target: ${JSON.stringify({ index: now.index, role: now.role, name: now.name })} }], ${STEP_QUIET_MS}, 3000))`), ...readItems(via, false)])
+        if (!/\\?"done\\?":1/.test(pressed.text)) return undefined
+        const after = await finish(`Clicked ${what} inside the page (background tab)`, pressed)
+        return after.ok ? after : undefined
+      }
       if (st.hidden && row && typeof row !== 'string') {
-        const pressed = await viaJs($, via, `JSON.stringify(await __snaprun.run([{ op: 'click', target: { index: ${row.index} } }], ${STEP_QUIET_MS}, 3000))`)
-        if (/"done":1/.test(toolText(pressed.text))) {
-          const after = await viaRead($, via, false)
-          return after.ok ? { ok: true, text: `Clicked ${what} inside the page (background tab) (${Date.now() - t0} ms)\n${after.text}` } : after
-        }
+        const done = await pressInPage()
+        if (done) return done
         // The page ignored a click inside it: bring the tab to the front for a real one.
         if (!(await chromeFront($))) return { ok: false, text: `${what}: in a background tab, where only in-page clicks work, and that click did nothing; the tab could not be brought to the front. Switch to it in Chrome first.` }
       }
@@ -1964,7 +2006,19 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
         ;[x, y] = at
         r = await batch([...guard(x, y), ...watch, click(x, y, what, q.count === '2'), ...readItems(via, true, hitCheck)])
       }
-      return finish(`Clicked ${what}`, r)
+      const res = await finish(`Clicked ${what}`, r)
+      // The click never arrived, or landed off its mark: if Chrome shows
+      // another tab, the click goes inside the page (never a final action).
+      if (!res.ok && via === 'chrome' && /^NOT-DELIVERED|: the click .* \(blocked\)/.test(res.text) && !(await checkFront($))) {
+        const final = row && typeof row !== 'string' && isFinal(row.role, row.name)
+        if (!final) {
+          const done = await pressInPage()
+          if (done) return done
+        }
+        return { ok: false, text: `${what}: this tab is in the background (Chrome shows another tab), where real clicks don't arrive${final ? ', and a final action must be a real click' : ''}. Switch to it in Chrome first.\n${res.text.split('\n').slice(1).join('\n')}` }
+      }
+      if (!res.ok && res.text.startsWith('NOT-DELIVERED')) return { ok: false, text: res.text.replace(/^NOT-DELIVERED /, '').replace('(Chrome shows another tab?)', '(nothing on the page saw it; read the page and try again)') }
+      return res
     }
     case '/web/type': {
       const text = q.text ?? ''
@@ -1980,13 +2034,15 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
         }
         // A background tab: type inside the page, read back; rich editors need
         // real keys, which Chrome only sends to the tab in front.
+        const typeInPage = async (): Promise<{ done?: { ok: boolean; text: string }; out: string }> => {
+          const typed = await batch([js(`JSON.stringify(await __snaprun.run([{ op: 'type', target: { index: ${row.index} }, text: ${JSON.stringify(text)}, clear: ${q.clear === '1'} }], ${STEP_QUIET_MS}, 3000))`), ...readItems(via, false)])
+          if (!/\\?"done\\?":1/.test(typed.text)) return { out: toolText(typed.text).slice(0, 300) }
+          const after = await finish(`Typed "${shown}" into ${q.ref} inside the page (background tab)`, typed)
+          return after.ok ? { done: after, out: '' } : { out: after.text.slice(0, 300) }
+        }
         if (st.hidden) {
-          const typed = await viaJs($, via, `JSON.stringify(await __snaprun.run([{ op: 'type', target: { index: ${row.index} }, text: ${JSON.stringify(text)}, clear: ${q.clear === '1'} }], ${STEP_QUIET_MS}, 3000))`)
-          const out = toolText(typed.text)
-          if (/"done":1/.test(out)) {
-            const after = await viaRead($, via, false)
-            return after.ok ? { ok: true, text: `Typed "${shown}" into ${q.ref} inside the page (background tab) (${Date.now() - t0} ms)\n${after.text}` } : after
-          }
+          const { done, out } = await typeInPage()
+          if (done) return done
           // A rich editor or a spin field needs real keys: bring the tab to the front.
           if (!(await chromeFront($))) {
             const why = /needs-real/.test(out) ? 'this field (a rich editor or a spin field) needs real typing' : `typing inside the page did not land (${out.slice(0, 120)})`
@@ -2020,7 +2076,7 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
           items.push(expect(row.index))
           items.push(click(...at, `the ${row.role} "${clipText(row.name, 40)}"`))
           // A click that landed elsewhere must not type there: stop the batch.
-          items.push(js(`if (__snaprun.hit && __snaprun.hit !== 'ok' && __snaprun.hit !== 'none') throw new Error('MISSED: the click landed on ' + __snaprun.hit); 1`))
+          items.push(js(`if (__snaprun.hit === 'none') throw new Error('NOT-DELIVERED: the click never reached the page'); if (__snaprun.hit && __snaprun.hit !== 'ok') throw new Error('MISSED: the click landed on ' + __snaprun.hit); 1`))
         }
         items.push(js(`__snaprun.focus(${row.index}, ${q.clear === '1'})`))
         into = ` into ${q.ref}`
@@ -2037,7 +2093,13 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
           : ''
       if (q.submit === '1') items.push(key('return'))
       items.push(...readItems(via, true, verify))
-      return finish(`Typed "${shown}"${into}${q.clear === '1' ? ' over the old text' : ''}${q.submit === '1' ? ' and Return' : ''}`, await batch(items))
+      const typedRes = await finish(`Typed "${shown}"${into}${q.clear === '1' ? ' over the old text' : ''}${q.submit === '1' ? ' and Return' : ''}`, await batch(items))
+      // The focusing click never arrived: Chrome shows another tab. Type inside the page there.
+      if (!typedRes.ok && via === 'chrome' && /NOT-DELIVERED/.test(typedRes.text) && typedRow && typeof typedRow !== 'string' && !(await checkFront($))) {
+        const again = await viaRouteOnce($, via, path, q)
+        return again
+      }
+      return typedRes
     }
     case '/web/key':
       // A background tab: Chrome sends real keys to the tab in front, so press it inside the page.
@@ -2049,23 +2111,28 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
       }
       if ((q.name ?? '').toLowerCase() === 'dismiss')
         return finish('Dismissed what was open', await batch([key('escape'), ...readItems(via, true, '__snaprun.dismiss();')]))
-      return finish(`Pressed ${q.name ?? ''}`, await batch([key(q.name ?? 'return'), ...readItems(via)]))
+      return finish(`Pressed ${q.name ?? ''}`, await batch([js('window.__snaprun && __snaprun.base && __snaprun.base(); 1'), key(q.name ?? 'return'), ...readItems(via)]))
     case '/web/scroll': {
       const down = q.direction !== 'up' && q.direction !== 'left'
-      const horizontal = q.direction === 'left' || q.direction === 'right'
-      // The element given, else the open panel's own scroller, else the page.
-      let target = '__snaprun.scroller()'
+      // The scroller holding the element given (or the list inside it), else
+      // the open panel's, an open list's, the page's, or the panel mid-screen.
+      let index = -1
       if (q.ref) {
         const row = viaRow(via, q.ref)
         if (typeof row === 'string') return { ok: false, text: row }
-        target = `__snaprun.els[${row.index}]`
+        index = row.index
       }
-      const amount = `${down ? '' : '-'}0.8 * ${target}.${horizontal ? 'clientWidth' : 'clientHeight'}`
-      const step = `${target}.scrollBy({ ${horizontal ? 'left' : 'top'}: ${amount}, behavior: 'instant' });`
+      const dir = JSON.stringify(q.direction ?? 'down')
       const before = q.until
-        ? `const f = __snaprun.find(${JSON.stringify(q.until)}, ${down}); if (f === 'none') { ${step} extra = 'not found yet: scrolled one step'; } else extra = f === 'visible' ? 'already on screen' : 'jumped to it';`
-        : step
-      return finish(q.until ? `Scrolled to "${q.until}"` : `Scrolled ${q.direction ?? 'down'}`, await batch([...readItems(via, true, before)]))
+        ? `const f = await __snaprun.scrollUntil(${JSON.stringify(q.until)}, ${down}, ${index}, ${!q.direction}); extra = f === 'none' ? 'NOT FOUND: scrolled to the end without finding it' : f === 'cap' ? 'NOT FOUND: still not there after 20 s of scrolling' : f === 'visible' ? 'already on screen' : 'brought into view';`
+        : `extra = __snaprun.scrollStep(${index}, ${dir}) === 'moved' ? '' : 'NOTHING MOVED: already at the end, or nothing here scrolls';`
+      const r = await finish(q.until ? `Scrolled to "${q.until}"` : `Scrolled ${q.direction ?? 'down'}`, await batch([...readItems(via, true, before)]))
+      // Not found, or nothing moved: an error, not "Scrolled".
+      if (r.ok && /\b(NOT FOUND|NOTHING MOVED): /.test(r.text.split('\n')[0]!)) {
+        const first = r.text.split('\n')[0]!
+        return { ok: false, text: `${q.until ? `"${q.until}" was not found` : `Did not scroll ${q.direction ?? 'down'}`}: ${/NOT FOUND/.test(first) ? 'scrolled to the end of the list without it' : 'already at the end, or nothing here scrolls'}.\n${r.text.split('\n').slice(1).join('\n')}` }
+      }
+      return r
     }
     case '/web/navigate': {
       const action = q.action
@@ -2091,8 +2158,9 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
       const now = viaState[via].url
       const bare = (u: string) => u.replace(/[?#].*$/, '').replace(/\/$/, '')
       const same = (a?: string, b?: string) => !!a && !!b && bare(a) === bare(b)
-      if (!r.ok || !now) return r
-      if (scriptable && before && same(now, before) && !same(now, target))
+      // Not settled: the page may not have left yet, so where it is now says nothing.
+      if (!r.ok || !now || !settle) return r
+      if (settle && scriptable && before && same(now, before) && !same(now, target))
         return { ok: false, text: `The page did not navigate: still on ${now}${target ? ` (asked for ${target})` : ''}. It may be busy (an upload) or asking to confirm leaving.\n${r.text.split('\n').slice(1).join('\n')}` }
       const where = target && !same(now, target) ? ` (now at ${now}, not exactly the address asked)` : ` (now at ${now})`
       return { ok: true, text: r.text.replace(/^[^\n]*/, line => line.replace(/^(Asked to open \S+|Went \w+)/, m => `${m}${where}`)) }
@@ -2115,9 +2183,9 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
       if (action === 'select') {
         if (!pick) return { ok: false, text: `No tab ${q.index}; there are ${tabs.length}.` }
         if (via === 'chrome') {
-          s.tab = pick.id
+          setTab(via, pick.id)
           // Also in Chrome itself, so real clicks and typing reach it.
-          if (q.front !== '0') await chromeFront($)
+          if (q.front !== '0' && !(await chromeFront($))) await checkFront($)
         } else await callTool($, `${VIA[via].prefix}tabs_select`, { tabId: pick.id })
         const r = await viaRead($, via, true)
         return r.ok ? { ok: true, text: `Switched to tab ${index}\n${r.text}` } : r
@@ -2126,7 +2194,7 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
         const created = await callTool($, `${VIA[via].prefix}${via === 'chrome' ? 'tabs_create_mcp' : 'tabs_create'}`, via === 'chrome' ? {} : { foreground: true })
         if (!created.ok) return { ok: false, text: toolText(created.text) }
         const id = via === 'chrome' ? /Tab ID:\s*(\d+)/.exec(created.text)?.[1] : /"tabId"\s*:\s*"([^"]+)"/.exec(created.text)?.[1]
-        if (id !== undefined) s.tab = via === 'chrome' ? Number(id) : id
+        if (id !== undefined) setTab(via, via === 'chrome' ? Number(id) : id)
         if (q.url) return finish(`Opened a new tab on ${q.url} (in the background: Snaprun acts inside the page there; a final Schedule or Post click needs the tab in front)`, await batch([{ name: 'navigate', input: { url: q.url } }, ...readItems(via)]))
         return { ok: true, text: 'Opened a new tab (in the background)\n' }
       }
@@ -2135,7 +2203,7 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
         if (id === undefined) return { ok: false, text: 'No tab to close.' }
         const closed = await callTool($, `${VIA[via].prefix}${via === 'chrome' ? 'tabs_close_mcp' : 'tabs_close'}`, { tabId: id })
         if (!closed.ok) return { ok: false, text: toolText(closed.text) }
-        if (id === s.tab) s.tab = undefined
+        if (id === s.tab) setTab(via, undefined)
         return { ok: true, text: 'Closed the tab\n' }
       }
       return { ok: false, text: 'tabs action is list, select, new or close' }
@@ -2428,31 +2496,45 @@ async function webPick(
 ): Promise<{ ok: boolean; text: string }> {
   const t0 = Date.now()
   if (!into || items.length === 0) return { ok: false, text: 'pick needs into (the field) and items.' }
-  const first = await webCall($, 'GET', '/web/snapshot', {}, browser)
-  if (!first.ok) return first
-  let screen = splitScreen(first.text).screen
+  const chosen = await chooseBrowser($, browser)
+  if (chosen !== 'own' && chosen !== 'chrome' && chosen !== 'pane') return { ok: false, text: chosen }
+  webBrowser = chosen
+  if (chosen === 'chrome') await hasChromeDirect($)
   const picked: string[] = []
   const missed: string[] = []
   // Through the extension or the pane: type, wait and click inside the page,
-  // ten items per call. A page that ignores that falls back to real input.
+  // ten items per call, with no read first. A page that ignores that falls
+  // back to real input from the first item not yet tried.
   const via: Via | undefined = (webBrowser === 'chrome' && !chromeDirect) || webBrowser === 'pane' ? (webBrowser as Via) : undefined
   let rest = items
+  let screen = ''
   if (via) {
+    const noTab = await viaEnsureTab($, via)
+    if (noTab) return { ok: false, text: noTab }
     rest = []
-    for (let k = 0; k < items.length; k += 10) {
-      const chunk = items.slice(k, k + 10)
+    for (let k = 0; k < items.length; k += 30) {
+      const chunk = items.slice(k, k + 30)
       $.ui.status(`Snaprun: picking ${k + 1}–${k + chunk.length} of ${items.length} in the page`)
       const run = await viaRun($, via, [{ op: 'pick', target: pageSpec(via, into), items: chunk }])
       const d = typeof run === 'string' ? undefined : run.details?.[0]
+      if (d) {
+        // Each item tried is either picked or missed, in order.
+        const missedNames = d.missedNames ?? d.missed.map(m => m.split(':')[0]!)
+        const tried = chunk.slice(0, d.picked + missedNames.length)
+        picked.push(...tried.filter(item => !missedNames.includes(item)))
+        missed.push(...d.missed)
+      }
       if (typeof run === 'string' || (run.why && run.why !== 'no-pick') || !d) {
-        rest = items.slice(k) // the page script could not type here: real input from this item on
+        rest = items.slice(k + (d ? d.picked + (d.missedNames ?? d.missed).length : 0)) // the page script could not go on here: real input from this item on
         break
       }
-      picked.push(...chunk.filter(item => !d.missed.some(m => m.startsWith(`${item}:`))))
-      missed.push(...d.missed)
     }
     const read = await viaRead($, via, true)
     if (read.ok) screen = splitScreen(read.text).screen || read.text
+  } else {
+    const first = await webCall($, 'GET', '/web/snapshot', {}, browser)
+    if (!first.ok) return first
+    screen = splitScreen(first.text).screen
   }
   for (const item of rest) {
     $.ui.status(`Snaprun: picking ${item} (${picked.length + missed.length + 1}/${items.length})`)
@@ -2518,21 +2600,22 @@ function pageSpec(via: Via, target: string): { index?: number; role?: string; na
   const t = target.trim()
   if (/^e\d+$/.test(t)) {
     const row = viaState[via].rows.find(r => r.ref === t)
-    return row ? { index: row.index } : { name: t }
+    return row ? { index: row.index, ...(row.name ? { role: row.role, name: row.name } : {}) } : { name: t }
   }
   const m = /^([a-z]+)\s+"(.+)"$/i.exec(t)
   return m ? { role: m[1]!.toLowerCase(), name: m[2]! } : { name: t.replace(/^"|"$/g, '') }
 }
 
-type PageRun = { done: number; failed?: number; why?: string; ms?: number[]; details?: Record<string, { picked: number; missed: string[] }> }
+type PageRun = { done: number; failed?: number; why?: string; ms?: number[]; details?: Record<string, { picked: number; missed: string[]; missedNames?: string[] }> }
 
 /** Runs page-script steps (WebScript.js run()) in one call through the
  * extension or the pane. A step that loaded another page ends the call: it
  * counts as done, by the progress the page script left in sessionStorage. */
 async function viaRun($: EngineInterface, via: Via, ops: Record<string, unknown>[]): Promise<PageRun | string> {
   await getPageScript($)
+  const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
   // The script check rides in the same call; only a page without it costs a read first.
-  const code = `(window.__snaprun && __snaprun.version === ${scriptVersion}) ? JSON.stringify(await __snaprun.run(${JSON.stringify(ops)}, ${STEP_QUIET_MS}, 3000)) : 'NOSCRIPT'`
+  const code = `(window.__snaprun && __snaprun.version === ${scriptVersion}) ? JSON.stringify(await __snaprun.run(${JSON.stringify(ops)}, ${STEP_QUIET_MS}, 3000, ${JSON.stringify(id)})) : 'NOSCRIPT'`
   let r = await viaJs($, via, code)
   if (!r.ok && /not allowed on chrome|regular web page/i.test(r.text)) return 'this tab shows a browser page: open a web page first'
   if (r.ok && toolText(r.text).includes('NOSCRIPT')) {
@@ -2547,16 +2630,34 @@ async function viaRun($: EngineInterface, via: Via, ops: Record<string, unknown>
       return (typeof v === 'string' ? JSON.parse(v) : v) as PageRun
     } catch {}
   }
-  // The page went away mid-run (a step navigated): find where it got to.
-  const read = await viaRead($, via, true)
-  if (!read.ok) return `the page changed during the steps and could not be read: ${read.text.slice(0, 200)}`
-  const p = await viaJs($, via, `sessionStorage.getItem('snaprun-run') || 'null'`)
-  try {
-    const v = JSON.parse(toolText(p.text)) as unknown
-    const progress = (typeof v === 'string' ? JSON.parse(v) : v) as { i: number; phase: string } | null
-    if (progress && typeof progress.i === 'number') return { done: progress.i + 1 }
-  } catch {}
-  return `the steps stopped without a result: ${raw.slice(0, 200)}`
+  // No answer: a step loaded another page, or the call timed out while a long
+  // wait still runs in the page. The page script keeps its progress and result
+  // in sessionStorage under this run's id, with the document it ran in.
+  const longest = Math.max(0, ...ops.map(o => (o.op === 'wait_for' ? Number(o.timeout) || 8000 : 3000) + (o.op === 'pick' ? 5000 * ((o.items as unknown[] | undefined)?.length ?? 1) : 0)))
+  const until = Date.now() + longest + 15000
+  type Progress = { id?: string; doc?: string; i: number; phase: string; op?: string; res?: PageRun; now?: string }
+  for (let tries = 0; ; tries++) {
+    const p = await viaJs($, via, `JSON.stringify({ ...(JSON.parse(sessionStorage.getItem('snaprun-run') || 'null') || {}), now: String(performance.timeOrigin) })`)
+    let progress: Progress | undefined
+    try {
+      const v = JSON.parse(toolText(p.text)) as unknown
+      progress = (typeof v === 'string' ? JSON.parse(v) : v) as Progress
+    } catch {}
+    if (progress && progress.id === id) {
+      if (progress.res) return progress.res
+      if (progress.doc !== progress.now) {
+        // Another document: the step under way left the page. A click or key
+        // did its job; a wait runs again on the new page.
+        const left = progress.phase === 'done' || (progress.op !== 'wait_for' && progress.op !== 'expect')
+        return { done: progress.i + (left ? 1 : 0) }
+      }
+      // Same page, no result yet: the steps are still running here.
+    } else if (progress && tries > 0) {
+      return `the steps stopped without a result (the page went to another site, or was replaced): ${raw.slice(0, 200)}`
+    }
+    if (Date.now() > until) return `the steps did not finish in time: ${raw.slice(0, 200)}`
+    await $.clock.sleep(tries === 0 ? 300 : 1000)
+  }
 }
 
 /** Names of final, outward actions: the whole name a commit word (optionally
@@ -2568,6 +2669,9 @@ function isFinal(role: string | undefined, name: string): boolean {
   return FINAL_ACTION.test(name.trim()) && (role === undefined || FINAL_ROLES.has(role))
 }
 
+/** The last web_steps run's steps and the same steps with refs named (for recording). */
+let namedRun: { steps: StepSpec[]; named: StepSpec[] } | undefined
+
 /** Runs written steps back to back, each checked; stops at the first that fails. */
 async function webSteps(
   $: EngineInterface,
@@ -2575,31 +2679,60 @@ async function webSteps(
   browser?: string,
   signal?: AbortSignal,
   repair?: { decider: Decider; fallback?: Decider },
-): Promise<{ ok: boolean; text: string; done: number; ran: StepSpec[]; repairs: { index: number; steps: StepSpec[] }[] }> {
+  maxSeconds = 240,
+): Promise<{ ok: boolean; text: string; done: number; ran: StepSpec[]; repairs: { index: number; steps: StepSpec[] }[]; steps?: StepSpec[] }> {
   const ran: StepSpec[] = []
   const repairs: { index: number; steps: StepSpec[] }[] = []
   const t0 = Date.now()
-  // A tab on a browser page (the new-tab page) can't be read: start blank
-  // there, since the steps read the page again as they need it.
-  const first = await webCall($, 'GET', '/web/snapshot', {}, browser)
-  let screen = first.ok ? splitScreen(first.text).screen : ''
-  const log: string[] = []
+  const deadline = t0 + maxSeconds * 1000
+  const chosen = await chooseBrowser($, browser)
+  if (chosen !== 'own' && chosen !== 'chrome' && chosen !== 'pane') return { ok: false, text: chosen, done: 0, ran, repairs }
+  webBrowser = chosen
+  if (chosen === 'chrome') await hasChromeDirect($)
   const via: Via | undefined = (webBrowser === 'chrome' && !chromeDirect) || webBrowser === 'pane' ? (webBrowser as Via) : undefined
-  // A target may still be loading: look again for up to 3 s.
+  // Through the extension or the pane, steps done in the page need no read
+  // first; a step with real input reads when it needs the screen (stale).
+  // A tab on a browser page (the new-tab page) can't be read: start blank.
+  let screen = ''
+  if (via) {
+    const noTab = await viaEnsureTab($, via)
+    if (noTab) return { ok: false, text: noTab, done: 0, ran, repairs }
+  } else {
+    const first = await webCall($, 'GET', '/web/snapshot', {}, browser)
+    screen = first.ok ? splitScreen(first.text).screen : ''
+  }
+  const log: string[] = []
+  // A ref from an earlier read, as role and name: what the final-action check,
+  // repairs and saved flows go by (refs are renumbered every session).
+  const named = (t: string | undefined): string | undefined => {
+    if (!t || !/^e\d+$/.test(t.trim())) return t
+    const row = via ? viaState[via].rows.find(r => r.ref === t.trim()) : undefined
+    if (row?.name) return `${row.role} "${row.name}"`
+    return targetName(screen || lastScreen, t.trim()) ?? t
+  }
+  // The steps as they will be saved and recorded: refs as role and name.
+  const namedSteps = steps.map(step => {
+    const out = { ...step }
+    for (const k of ['click', 'into', 'via']) if (typeof out[k] === 'string') out[k] = named(out[k] as string)
+    return out
+  })
+  namedRun = { steps, named: namedSteps }
+  // A target may still be loading: look again for up to 3 s. One that sits
+  // off screen in a panel that scrolls on its own is brought into view first.
   const target = async (name: string) => {
-    let w = await waitForScreen($, screen, sc => !!findTarget(sc, name) || !!lastAmbiguous, 3000)
-    screen = w.screen
-    let el = findTarget(screen, name)
-    // Not on screen: it may sit in a panel that scrolls on its own; bring it into view.
+    let el = screen ? findTarget(screen, name) : undefined
     if (!el && !lastAmbiguous && via) {
       const r = await viaJs($, via, `__snaprun.reveal(${JSON.stringify(pageSpec(via, name))})`)
-      if (/revealed/.test(r.text)) {
-        const read = await viaRead($, via, true)
-        if (read.ok) screen = splitScreen(read.text).screen || read.text
-        el = findTarget(screen, name)
-      }
+      const read = await viaRead($, via, true)
+      if (read.ok) screen = splitScreen(read.text).screen || read.text
+      el = findTarget(screen, name)
+      void r
     }
-    void w
+    if (!el && !lastAmbiguous) {
+      const w = await waitForScreen($, screen, sc => !!findTarget(sc, name) || !!lastAmbiguous, 3000)
+      screen = w.screen
+      el = findTarget(screen, name)
+    }
     return el
   }
   const missing = (name: string) =>
@@ -2607,11 +2740,13 @@ async function webSteps(
   // A step that failed (its target gone or renamed): the decision model does
   // that one step from the page as it is. Never for a final action.
   const tryRepair = async (i: number, why: string): Promise<boolean> => {
-    const step = steps[i]!
+    const step = namedSteps[i]!
     const goal = stepGoal(step)
     const label = (str(step.click) ?? '').replace(/^[a-z]+\s+"/i, '').replace(/"$/, '')
     const role = /^([a-z]+)\s+"/i.exec(str(step.click) ?? '')?.[1]?.toLowerCase()
     if (!repair || !goal || isFinal(role, label) || signal?.aborted || /ambiguous|matches several/.test(why)) return false
+    // What no model can fix from the page: a tab Chrome doesn't show, the time budget.
+    if (/could not be brought to the front|Switch to it in Chrome|in the background/.test(why) || Date.now() > deadline - 10000) return false
     log.push(`${i + 1}. ${describeStep(step)}: ${why}; asking ${repair.decider.name} to do this step`)
     $.ui.status(`Snaprun: repairing step ${i + 1}`)
     const r = await runGoal($, {
@@ -2625,20 +2760,31 @@ async function webSteps(
       maxSteps: 4,
       decider: repair.decider,
       fallback: repair.fallback,
-      deadline: Date.now() + 45000,
+      deadline: Math.min(Date.now() + 45000, deadline),
       signal,
       withScreen: false,
     })
+    // A repair must not have done a final action on its own.
+    const finalDone = r.acted.find(a => {
+      const c = str(a.click) ?? ''
+      const m = /^([a-z]+)\s+"(.+)"$/i.exec(c)
+      return m ? isFinal(m[1]!.toLowerCase(), m[2]!) : isFinal(undefined, c)
+    })
+    if (finalDone) {
+      log.push(`   the repair clicked a final action (${describeStep(finalDone)}): stopping here`)
+      return false
+    }
     // A click repair that acted and ran out of steps without giving up still
     // did the step (YouTube's "Show more" became "Hide advanced settings").
     const clickDone = !!step.click && !r.ok && r.acted.length > 0 && !/gave up|cancelled|No decision/.test(r.text)
+    const sure = r.ok
     if ((!r.ok && !clickDone) || r.acted.length === 0) {
       log.push(`   the repair did not work: ${firstLine(r.text).slice(0, 200)}`)
       return false
     }
     // A repaired typing step counts only if the field shows the text now.
     if (step.type !== undefined && via && str(step.into)) {
-      const check = await viaJs($, via, `__snaprun.verifyTyped(${JSON.stringify(pageSpec(via, str(step.into)!))}, ${JSON.stringify(str(step.type) ?? '')})`)
+      const check = await viaJs($, via, `__snaprun.verifyTyped(${JSON.stringify(pageSpec(via, str(step.into)!))}, ${JSON.stringify(str(step.type) ?? '')}, ${step.clear !== false})`)
       const shows = toolText(check.text)
       if (!/^"?ok"?$/.test(shows.trim())) {
         log.push(`   the repair said done, but the field ${shows.slice(0, 120)}`)
@@ -2646,7 +2792,8 @@ async function webSteps(
       }
     }
     screen = r.screen
-    repairs.push({ index: i, steps: r.acted })
+    // Only a repair the model saw succeed rewrites the saved flow.
+    if (sure) repairs.push({ index: i, steps: r.acted })
     ran.push(...r.acted)
     log.push(`   repaired in ${r.seconds.toFixed(1)} s: ${r.acted.map(describeStep).join('; ')}`)
     return true
@@ -2662,7 +2809,7 @@ async function webSteps(
       return { op: 'type', target: s('into') ? pageSpec(via, s('into')!) : undefined, text: s('type') ?? '', clear: step.clear !== false }
     if (step.pick !== undefined && s('into')) {
       const items = Array.isArray(step.pick) ? (step.pick as unknown[]).filter((x): x is string => typeof x === 'string') : s('pick') ? [s('pick')!] : []
-      return items.length <= 10 ? { op: 'pick', target: pageSpec(via, s('into')!), items } : undefined
+      return items.length <= 30 ? { op: 'pick', target: pageSpec(via, s('into')!), items } : undefined
     }
     if (s('wait_for')) return { op: 'wait_for', text: s('wait_for'), timeout: Number(step.timeout_ms) || 8000 }
     if (s('await')) return { op: 'wait_for', text: s('await'), timeout: Number(step.timeout_ms) || 90000 }
@@ -2672,11 +2819,11 @@ async function webSteps(
     if (s('scroll_to')) return { op: 'scroll_to', text: s('scroll_to') }
     return undefined
   }
-  const fallbackWhy = new Set(['no-effect', 'failed', 'type-failed', 'covered', 'offscreen', 'no-pick', 'needs-real'])
+  const fallbackWhy = new Set(['no-effect', 'failed', 'type-failed', 'offscreen', 'no-pick', 'needs-real'])
   let forceReal = -1 // a step the page script could not do: run it with real input
   let stale = false // in-page steps skipped reads: read before a real-input step
   for (let i = 0; i < steps.length; ) {
-    if (via && i !== forceReal && pageOp(steps[i]!)) {
+    if (via && i !== forceReal && pageOp(steps[i]!) && Date.now() <= deadline) {
       const start = i
       const ops: Record<string, unknown>[] = []
       while (i < steps.length && i !== forceReal && pageOp(steps[i]!) && ops.length < 12) ops.push(pageOp(steps[i++]!)!)
@@ -2699,6 +2846,7 @@ async function webSteps(
           // Try that one step with real input, then go on in the page.
           forceReal = k
           i = k
+          stale = true
           log.push(`${k + 1}. ${describeStep(steps[k]!)}: ${run.why} in the page; trying real input`)
           continue
         }
@@ -2728,6 +2876,10 @@ async function webSteps(
     if (signal?.aborted) {
       log.push(`${i + 1}. not run: the call was cancelled`)
       return { ok: false, text: `Stopped at step ${i + 1}: cancelled.\n${log.join('\n')}\n\n${screen}\n`, done: i, ran, repairs }
+    }
+    if (Date.now() > deadline) {
+      log.push(`${i + 1}. not run: the call's time budget (${maxSeconds} s) ran out`)
+      return { ok: false, text: `Stopped at step ${i + 1}: out of time. Run the rest in another call.\n${log.join('\n')}\n\n${screen}\n`, done: i, ran, repairs }
     }
     $.ui.status(`Snaprun: step ${i + 1}/${steps.length}`)
     const ts = Date.now()
@@ -2815,22 +2967,29 @@ async function webSteps(
   // replace it later (TikTok put the video's filename over the caption once
   // the upload finished). Checked once, at the end.
   if (via) {
-    for (const [k, step] of steps.entries()) {
-      if (step.type === undefined || !str(step.into) || !(str(step.type) ?? '').trim()) continue
-      if (!ran.includes(step)) continue
-      const check = await viaJs($, via, `__snaprun.verifyTyped(${JSON.stringify(pageSpec(via, str(step.into)!))}, ${JSON.stringify(str(step.type) ?? '')})`)
-      const shows = toolText(check.text).trim().replace(/^"|"$/g, '')
-      if (shows === 'ok' || shows === 'missing') continue
-      const read = await viaRead($, via, true)
-      if (read.ok) screen = read.text
-      log.push(`${k + 1}. ${describeStep(step)}: the page changed this text afterwards: the field now ${shows.slice(0, 120)}`)
-      $.ui.status(undefined)
-      return {
-        ok: false,
-        text: `The steps ran, but a field no longer shows what was typed (step ${k + 1}). Type it again after whatever replaced it (an upload finishing, for example).\n${log.join('\n')}\n\n${screen}\n`,
-        done: steps.length,
-        ran,
-        repairs,
+    const typedSteps = [...steps.entries()].filter(([k, step]) => step.type !== undefined && str(step.into) && (str(step.type) ?? '').trim() && (ran.includes(step) || repairs.some(x => x.index === k)))
+    if (typedSteps.length) {
+      const list = typedSteps.map(([, step]) => [pageSpec(via, str(step.into)!), str(step.type) ?? '', step.clear !== false])
+      const check = await viaJs($, via, `__snaprun.recheckTyped(${JSON.stringify(list)})`)
+      let problems: [number, string][] = []
+      try {
+        const v = JSON.parse(toolText(check.text)) as unknown
+        problems = (typeof v === 'string' ? JSON.parse(v) : v) as [number, string][]
+      } catch {}
+      const gone = problems.filter(([, what]) => what === 'gone')
+      for (const [n] of gone) log.push(`${typedSteps[n]![0] + 1}. ${describeStep(typedSteps[n]![1])}: that field is no longer on the page, so its text was not checked`)
+      const wrong = problems.filter(([, what]) => what !== 'gone')
+      if (wrong.length) {
+        for (const [n, what] of wrong) log.push(`${typedSteps[n]![0] + 1}. ${describeStep(typedSteps[n]![1])}: the field now ${what.slice(0, 120)}`)
+        $.ui.status(undefined)
+        const first = typedSteps[wrong[0]![0]]![0] + 1
+        return {
+          ok: false,
+          text: `The steps ran, but ${wrong.length === 1 ? 'a field no longer shows' : `${wrong.length} fields no longer show`} what was typed (step ${first}${wrong.length > 1 ? ' and more' : ''}). Type it again after whatever replaced it (an upload finishing, for example).\n${log.join('\n')}\n\n${screen}\n`,
+          done: steps.length,
+          ran,
+          repairs,
+        }
       }
     }
   }
@@ -2841,6 +3000,7 @@ async function webSteps(
     done: steps.length,
     ran,
     repairs,
+    steps: namedSteps,
   }
 }
 
@@ -2953,17 +3113,19 @@ async function runRecord($: EngineInterface, input: Record<string, unknown>): Pr
       const drop = new Set((Array.isArray(input.drop) ? input.drop : []).map(Number))
       const kept = rec.steps.filter((_, i) => !drop.has(i + 1))
       const steps = templatize(kept, (vars ?? {}) as Record<string, unknown>)
+      const unused = Object.keys((vars ?? {}) as object).filter(k => !JSON.stringify(steps).includes(`{{${k}}}`))
       // Values that likely change per run but have no var: long texts, dates, times.
       const literals = new Set<string>()
       for (const st of steps) {
         for (const v of Object.values(st)) {
           if (typeof v !== 'string' || v.includes('{{')) continue
           if (v.length > 40) literals.add(v.slice(0, 60))
-          for (const d of v.matchAll(/\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,?\s+[A-Z][a-z]{2,8}\s+\d{1,2}\b|\b[A-Z][a-z]{2,8}\s+\d{1,2}(?:,\s*\d{4})?\b|\b\d{1,2}\/\d{1,2}\/\d{2,4}\b|\b\d{1,2}:\d{2}\s*(?:AM|PM)?/g))
+          for (const d of v.matchAll(/\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,?\s+[A-Z][a-z]{2,8}\s+\d{1,2}\b|\b[A-Z][a-z]{2,8}\s+\d{1,2}(?:,\s*\d{4})?\b|\b\d{1,2}\/\d{1,2}\/\d{2,4}\b|\b\d{1,2}:[0-5]\d\b(?:\s*(?:AM|PM))?/g))
             literals.add(d[0])
         }
       }
-      const suggest = literals.size ? `\nThese values stay fixed in the flow; if they change per run, run save again (same recording) with vars for them: ${[...literals].slice(0, 8).map(l => JSON.stringify(l)).join(', ')}.` : ''
+      let suggest = literals.size ? `\nThese values stay fixed in the flow; if they change per run, run save again (same recording) with vars for them: ${[...literals].slice(0, 8).map(l => JSON.stringify(l)).join(', ')}.` : ''
+      if (unused.length) suggest += `\nThese vars matched nothing in the steps (their value appears in no step, exactly): ${unused.join(', ')}. Check the value given for each.`
       await $.store.set(`flow:${saveName}`, { steps, vars: Object.keys((vars ?? {}) as object), savedAt: new Date().toISOString() })
       lastRecording = rec
       recording = undefined
@@ -3066,14 +3228,28 @@ async function runSteps(
     }
   }
   try {
-    const r = await webSteps($, filled, undefined, signal, repair)
-    for (const step of r.ran) record(step)
+    const r = await webSteps($, filled, undefined, signal, repair, Math.min(Math.max(Number(input.max_seconds) || 240, 10), 600))
+    for (const step of r.ran) {
+      const k = namedRun?.steps.indexOf(step) ?? -1
+      record(k >= 0 ? namedRun!.named[k] : step)
+    }
     const saveAs = str(input.save_as)
     let saved = ''
     if (r.ok && saveAs) {
       // The steps as given, placeholders kept: the flow replays with new vars.
-      await $.store.set(`flow:${saveAs}`, { steps, vars: Object.keys(values), savedAt: new Date().toISOString() })
-      saved = `\nSaved as flow "${saveAs}": replay with web_steps flow "${saveAs}" and vars.`
+      // Refs (renumbered every session) are saved as the role and name they pointed at.
+      const toSave = (steps as StepSpec[]).map((step, k) => {
+        const out = { ...step }
+        for (const key of ['click', 'into', 'via']) {
+          const v = out[key]
+          if (typeof v === 'string' && /^e\d+$/.test(v.trim()) && typeof r.steps?.[k]?.[key] === 'string') out[key] = r.steps[k]![key]
+        }
+        return out
+      })
+      const refsLeft = toSave.some(st => ['click', 'into', 'via'].some(key => typeof st[key] === 'string' && /^e\d+$/.test((st[key] as string).trim())))
+      if (refsLeft) saved = `\nNot saved as "${saveAs}": some steps name targets by ref, which change every session; name them by role and name (button "Next").`
+      else await $.store.set(`flow:${saveAs}`, { steps: toSave, vars: Object.keys(values), savedAt: new Date().toISOString() })
+      if (!refsLeft) saved = `\nSaved as flow "${saveAs}": replay with web_steps flow "${saveAs}" and vars.`
     }
     if (r.repairs.length && flowName && Array.isArray(steps)) {
       // Patch the saved flow: each repaired step becomes what fixed it, values back to {{vars}}.
@@ -3379,6 +3555,7 @@ export const register: Register = (on, options) => {
           vars: { type: 'object', description: 'Values for {{name}} placeholders in the steps.' },
           save_as: { type: 'string', description: 'When every step succeeds, save the steps under this name.' },
           repair: { type: 'boolean', description: 'Let the decision model do a step whose target is gone (default true).' },
+          max_seconds: { type: 'number', description: 'Time budget for the whole call (default 240): it stops before the next step once spent.' },
           ...browserProperty,
         },
       },
@@ -3535,7 +3712,7 @@ export const register: Register = (on, options) => {
           str(input.browser),
         )
         // A step that changed nothing the page shows is not part of the flow.
-        if (ok && spec.method === 'POST' && splitScreen(text).screen !== before) record(stepFor(route.path, route.query, before))
+        if (ok && spec.method === 'POST' && screenRows(splitScreen(text).screen) !== screenRows(before)) record(stepFor(route.path, route.query, before))
         return ok ? { result: text } : { deny: text }
       } catch (error) {
         return { deny: String(error instanceof Error ? error.message : error) }
