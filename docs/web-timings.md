@@ -203,6 +203,24 @@ Measured in the person's Chrome through the extension (local test page, 400 ms t
 | 9-step test post (saved flow) | 4.6 s | 3.5 s; in-page steps ~45 ms each |
 | `web_pick`, 14 countries, one with no match | ~0.65 s each, a miss 5 s | 8.1 s in all: ~0.5 s each (0.4 s of it the page's search), the miss ~1.5 s |
 
+## One call per post: recorded flows with repair (2026-12-02)
+
+Claude's own turns (~5–6 s each, ~20 per post) now cost more than the browser. So a recurring task becomes one call:
+
+- **`web_record start <name>`** keeps every successful browser action as a flow step, targeted by role and name taken from the page it was done on. That covers single tools, `web_pick`, `web_steps` and `web_do`'s own actions.
+- **`web_record save`** with `vars` turns the day's values into `{{placeholders}}` and stores the flow in the plugin's store. A list var (`"countries": [...]`) replaces a pick of exactly those items. `list`, `show`, `delete` and `discard` manage flows.
+- **`web_steps flow <name>` with new `vars`** replays it in one call. A whole `"{{name}}"` takes a list as it is.
+- **Repair.** A replayed step that can't find its target (renamed, moved, missing) goes to the decision model (`decision_model`, then `fallback_model`) as a goal for that step alone: at most 4 actions and 45 s. The saved flow is then patched with what worked, values turned back into placeholders. Final actions (Schedule, Post, Publish, Share, Send, Submit, Pay, Buy, Delete, Confirm) are never repaired, so they come back to Claude. `repair: false` turns repair off.
+
+Tested in the person's Chrome through the extension, on the local test page:
+
+| | Time |
+|---|---|
+| Recording the post by hand (7 actions, one Claude turn each) | 7 calls |
+| Replay with 3 new countries | 1 call, 3.9 s |
+| Replay after a "redesign" renamed "Facebook only" to "Only Facebook" | 1 call, 11.2 s; Opus repaired the step in 4.7 s, and the flow was patched |
+| The next replay | 1 call, 2.5 s, no model call |
+
 ## web_do runs (Opus deciding)
 
 - **The person's Chrome, through the extension:** two goals (open HN "new", then the first story's comments), 2 actions and 4 decisions, 6.4 s in all.
