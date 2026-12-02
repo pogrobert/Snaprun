@@ -11,7 +11,7 @@
 // (aria-labelledby, aria-label, <label>, alt, text, title, placeholder).
 (() => {
   // Bump with every change: a page holding an older copy gets this one.
-  const VERSION = 11;
+  const VERSION = 12;
   if (window.__snaprun && window.__snaprun.version === VERSION) return;
   // loadId: a new one per document, so the mod knows when a page has loaded since its last screenshot.
   const S = (window.__snaprun = { version: VERSION, els: [], last: performance.now(), loadId: Math.random().toString(36).slice(2, 9) });
@@ -19,9 +19,36 @@
   // Whitespace collapsed; zero-width characters (Meta names icon buttons "\u200b") dropped.
   const flat = (s) => (s || '').replace(/[\u200b-\u200d\u2060\ufeff]/g, '').replace(/\s+/g, ' ').trim();
   const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
-  const mark = () => { S.last = performance.now(); };
-  new MutationObserver(mark).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  // Waiters woken by the next change, so waits react at once instead of polling.
+  const waiters = [];
+  const mark = () => {
+    S.last = performance.now();
+    while (waiters.length) waiters.pop()();
+  };
+  const change = (ms) => new Promise((r) => { waiters.push(r); setTimeout(r, ms); });
+  // Changes that change nothing don't count: an attribute written with the
+  // value it had, and style churn (tickers, hover effects, JS animations).
+  new MutationObserver((list) => {
+    for (const m of list) {
+      if (m.type === 'attributes') {
+        if (m.attributeName === 'style') continue;
+        if (m.target.getAttribute && m.target.getAttribute(m.attributeName) === m.oldValue) continue;
+      }
+      return mark();
+    }
+  }).observe(document, { subtree: true, childList: true, attributes: true, attributeOldValue: true, characterData: true });
   addEventListener('scroll', mark, { capture: true, passive: true });
+  // Finished downloads, observed as they end: the timing buffer
+  // getEntriesByType reads stops at 250 entries on long-lived apps.
+  try { new PerformanceObserver(() => mark()).observe({ type: 'resource' }); } catch (e) {}
+  // The animation frame paints the step's effect; a covered window may stop
+  // frames, so a timer stands in after 34 ms.
+  const frame = () => new Promise((r) => {
+    let done = false;
+    const f = () => { if (!done) { done = true; r(); } };
+    requestAnimationFrame(f);
+    setTimeout(f, 34);
+  });
   // A navigation to another document is starting: through a browser that
   // gives no page events (the extension, the pane), settle() says so instead
   // of reading the old page.
@@ -31,7 +58,6 @@
       mark();
     });
   }
-  let resources = 0;
 
   const INPUT = { checkbox: 'checkbox', radio: 'radio', submit: 'button', button: 'button', reset: 'button',
     image: 'button', file: 'button', color: 'button', search: 'search', password: 'secure', range: 'slider' };
@@ -178,6 +204,18 @@
     return hit;
   };
 
+  // The open modal dialog, if any (the last in document order is usually on top).
+  const openModal = () => {
+    let modal = null;
+    for (const el of document.querySelectorAll('[aria-modal="true"],dialog[open]')) {
+      if (el.tagName === 'DIALOG' && !el.matches(':modal')) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width * r.height < 400 || !el.checkVisibility({ visibilityProperty: true })) continue;
+      modal = el;
+    }
+    return modal;
+  };
+
   S.snapshot = (maxText) => {
     const t0 = performance.now();
     S.els = [];
@@ -237,13 +275,7 @@
       }
     };
     // A modal dialog open: list only it (the page behind is inert to a person too).
-    let modal = null;
-    for (const el of document.querySelectorAll('[aria-modal="true"],dialog[open]')) {
-      if (el.tagName === 'DIALOG' && !el.matches(':modal')) continue;
-      const r = el.getBoundingClientRect();
-      if (r.width * r.height < 400 || !el.checkVisibility({ visibilityProperty: true })) continue;
-      modal = el; // the last one in document order is usually on top
-    }
+    const modal = openModal();
     if (modal) {
       consider(modal, 'dialog', boxFor(document));
       walk(modal, boxFor(document));
@@ -421,29 +453,39 @@
   // finished downloads have been quiet for `quiet` ms and no finite animation
   // runs (or after `cap`), or at once with 'leaving' when the page is
   // navigating to another document.
-  S.settle = (quiet, cap) => new Promise((resolve) => {
+  S.settle = async (quiet, cap) => {
     const t0 = performance.now();
-    const tick = () => {
-      if (S.leaving) return resolve('leaving');
-      const n = performance.getEntriesByType('resource').length;
-      if (n !== resources) { resources = n; mark(); }
+    // Two frames first: the step's own effect gets painted.
+    await frame();
+    await frame();
+    for (;;) {
+      if (S.leaving) return 'leaving';
       const [since, anim, busy] = S.quiet();
       const now = performance.now();
-      if ((since >= quiet && anim === 0 && !busy && document.readyState !== 'loading') || now - t0 >= cap) return resolve(now - t0 >= cap ? (busy ? 'still busy' : 'capped') : 'quiet');
-      setTimeout(tick, Math.max(10, Math.min(50, quiet - since)));
-    };
-    tick();
-  });
+      if (since >= quiet && anim === 0 && !busy && document.readyState !== 'loading') return 'quiet';
+      if (now - t0 >= cap) return busy ? 'still busy' : 'capped';
+      await change(Math.max(10, Math.min(50, quiet - since)));
+    }
+  };
 
   // Watches where the next pointer press lands, so a click sent by position
   // through another tool (the extension, the pane) can be checked: S.hit is
   // 'ok' when it reached element i (or what labels it), else what it hit.
+  // A press that lands elsewhere is stopped before the page sees it (its
+  // pointer, mouse and click events), so a stale position does nothing.
   S.expect = (i) => {
     const el = S.els[i];
     S.hit = 'none';
     if (!el || !el.isConnected) return 'gone';
+    const types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'];
+    let block = false;
+    const cleanup = () => types.forEach((t) => removeEventListener(t, guardEvent, true));
+    const guardEvent = (e) => {
+      if (e.type === 'pointerdown') on(e);
+      if (block) { e.preventDefault(); e.stopImmediatePropagation(); }
+      if (e.type === 'click') cleanup();
+    };
     const on = (e) => {
-      removeEventListener('pointerdown', on, true);
       const path = e.composedPath ? e.composedPath() : [e.target];
       const t = path[0] || e.target;
       // An element that ignores the pointer (pointer-events: none) passes the
@@ -452,28 +494,38 @@
       const inside = e.clientX >= r.left - 1 && e.clientX <= r.right + 1 && e.clientY >= r.top - 1 && e.clientY <= r.bottom + 1;
       const ok = path.includes(el) || (inside && t && t.contains && t.contains(el)) || (el.labels && [...el.labels].some((l) => path.includes(l)));
       const what = t && t.tagName ? t.tagName.toLowerCase() + (t.id ? '#' + t.id : '') + (flat(t.innerText || '') ? ' "' + cut(flat(t.innerText), 50) + '"' : '') : '?';
-      S.hit = ok ? 'ok' : what + ' at ' + Math.round(e.clientX) + ',' + Math.round(e.clientY);
+      block = !ok;
+      S.hit = ok ? 'ok' : what + ' at ' + Math.round(e.clientX) + ',' + Math.round(e.clientY) + ' (blocked)';
     };
-    addEventListener('pointerdown', on, true);
+    types.forEach((t) => addEventListener(t, guardEvent, true));
+    setTimeout(cleanup, 3000);
     return 'armed';
   };
 
   // Something on screen says it is still working: aria-busy, a progress bar,
   // or a short "Loading…" text (Meta's audience dialog before its fields).
   let busyTick = 0;
+  // Only what blocks the next step counts: inside the open modal when there
+  // is one, on screen and not covered. A progress bar with a value (an
+  // upload's percentage) runs on its own and doesn't hold steps back.
+  const shownHere = (el) => {
+    const r = el.getBoundingClientRect();
+    if (!(r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && el.checkVisibility())) return false;
+    const part = visiblePart(r, { x: 0, y: 0, clip: { l: 0, t: 0, r: innerWidth, b: innerHeight } });
+    return !!part && !coverOf(el, part, { x: 0, y: 0, clip: { l: 0, t: 0, r: innerWidth, b: innerHeight } });
+  };
   S.busy = () => {
-    for (const el of document.querySelectorAll('[aria-busy="true"],[role=progressbar]')) {
-      const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && el.checkVisibility()) return true;
+    const scope = openModal() || document;
+    for (const el of scope.querySelectorAll('[aria-busy="true"],[role=progressbar]')) {
+      if (el.getAttribute('role') === 'progressbar' && el.hasAttribute('aria-valuenow')) continue;
+      if (shownHere(el)) return true;
     }
-    // The text check walks the document: every third call.
+    // The text check walks the scope: every third call.
     if (busyTick++ % 3) return S.lastBusy || false;
     S.lastBusy = false;
-    const found = document.evaluate("//*[not(*)][string-length(normalize-space(.)) < 14][starts-with(normalize-space(.), 'Loading') or starts-with(normalize-space(.), 'Searching')]", document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+    const found = document.evaluate(".//*[not(*)][string-length(normalize-space(.)) < 14][starts-with(normalize-space(.), 'Loading') or starts-with(normalize-space(.), 'Searching')]", scope, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
     for (let i = 0; i < found.snapshotLength; i++) {
-      const el = found.snapshotItem(i);
-      const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && el.checkVisibility()) { S.lastBusy = true; break; }
+      if (shownHere(found.snapshotItem(i))) { S.lastBusy = true; break; }
     }
     return S.lastBusy;
   };
@@ -530,13 +582,18 @@
     return null;
   };
 
+  // Checks again on each change (at most once per 16 ms), not on a timer.
   S.waitFor = async (fn, ms) => {
     const t0 = performance.now();
     for (;;) {
       const v = fn();
       if (v) return v;
-      if (performance.now() - t0 > ms) return null;
-      await sleep(80);
+      const left = ms - (performance.now() - t0);
+      if (left <= 0) return null;
+      const t = performance.now();
+      await change(Math.min(left, 100));
+      const spent = performance.now() - t;
+      if (spent < 16) await sleep(16 - spent);
     }
   };
 
@@ -608,6 +665,29 @@
 
   // The option a typeahead shows for item: exact name or id (a country code)
   // first, then a name starting with it; options over other clickable rows.
+  // The list a typeahead field controls (aria-controls/aria-owns), else the
+  // one visible listbox: its option names, and the one matching an item
+  // (exact name or id, then a name starting with it).
+  const listShown = (field) => {
+    let root = null;
+    const id = field.getAttribute('aria-controls') || field.getAttribute('aria-owns');
+    if (id) root = (field.getRootNode().getElementById ? field.getRootNode().getElementById(id) : null) || document.getElementById(id);
+    if (!root) {
+      const boxes = [...document.querySelectorAll('[role=listbox]')].filter((b) => b.checkVisibility() && b.getBoundingClientRect().height > 0);
+      if (boxes.length === 1) root = boxes[0];
+    }
+    const opts = root ? [...root.querySelectorAll('[role=option],[role=menuitem],[role=menuitemcheckbox],[role=treeitem]')].filter((o) => o.checkVisibility()) : [];
+    const name = (o) => flat(o.getAttribute('aria-label') || o.innerText || '').toLowerCase();
+    return {
+      root,
+      names: opts.map(name).join('|'),
+      hit: (item) => {
+        const want = flat(item).toLowerCase();
+        return opts.find((o) => name(o) === want || idOf(o).toLowerCase() === want) || opts.find((o) => name(o).startsWith(want)) || null;
+      },
+    };
+  };
+
   const optionFor = (item, field) => {
     const want = flat(item).toLowerCase();
     const rows = S.snapshot(150).rows.filter((r) => S.els[r[0]] !== field && !(r[9] || '').includes('disabled'));
@@ -645,15 +725,29 @@
         else res = await S.insert(el, st.text || '', st.clear !== false);
       } else if (st.op === 'pick') {
         const picked = [], missed = [];
+        let field = null;
         for (const item of st.items || []) {
-          const field = await find(st.target);
+          if (!field || !field.isConnected) field = await find(st.target);
           if (!field) { res = 'missing'; break; }
           if (deepActive() !== field) await S.press(field);
+          const before = listShown(field).names;
+          const typedAt = performance.now();
           const typed = await S.insert(field, item, true);
           if (typed !== 'ok') { res = 'type-failed'; break; }
-          await sleep(50);
-          const opt = await S.waitFor(() => (S.busy() ? null : optionFor(item, field)), 5000);
-          if (!opt) { missed.push(item + ': no option'); continue; }
+          // The matching option, or 'none' once fresh results have stood
+          // still for 300 ms without one (or 1.5 s passed with no change).
+          let names = before, stillSince = performance.now();
+          const opt = await S.waitFor(() => {
+            if (S.busy()) return null;
+            const shown = listShown(field);
+            const hit = shown.root ? shown.hit(item) : optionFor(item, field);
+            if (hit) return hit;
+            if (shown.names !== names) { names = shown.names; stillSince = performance.now(); }
+            const now = performance.now();
+            if ((names !== before && now - stillSince > 300) || now - typedAt > 1500 + (names === before ? 0 : 1500)) return 'none';
+            return null;
+          }, 5000);
+          if (!opt || opt === 'none') { missed.push(item + ': no option' + (names ? ' (shown: ' + names.split('|').slice(0, 4).join(', ') + ')' : '')); continue; }
           const pressed = await S.press(opt);
           if (pressed !== 'ok') { missed.push(item + ': ' + pressed); continue; }
           picked.push(item);

@@ -169,6 +169,40 @@ Measured in the person's Chrome through the extension, on a local test page with
 
 Unknown so far: whether Meta, LinkedIn, TikTok or YouTube ignore synthetic clicks in places. The fallback to real input covers a step that does nothing, but not a step that does something wrong.
 
+## Settle on the step's effect; a faster picker (2026-12-02)
+
+From a code audit and settle research (notes `speed-code-audit.md`, `speed-settle.md`):
+
+**Waits react to changes instead of polling.**
+- `waitFor()` and `settle()` wake on the next DOM change (at most once per 16 ms), not on 25–80 ms timers.
+- Changes that change nothing don't count: an attribute rewritten with the value it had, and `style` churn such as tickers and JS animations.
+- Between steps inside the page, a step first checks its own effect (the DOM, focus, state or address changed; the typed text landed; the option appeared). Then come two animation frames (with a 34 ms timer standing in when a covered window pauses frames) and 40 ms of quiet instead of 100 ms. Reads that go back to Claude keep 100 ms.
+
+**The network signal no longer goes blind on long-lived apps.**
+- Finished downloads are observed with a `PerformanceObserver`.
+- `getEntriesByType('resource')` stops at 250 entries, so on long-lived apps like Meta Business Suite settle had stopped seeing requests finish.
+
+**Busy means blocking.**
+- Only `aria-busy`, an indeterminate progress bar, or a short "Loading…" text counts.
+- It must be on screen, not covered, and inside the open modal when there is one.
+- An upload's progress bar with a percentage no longer holds every step for up to 3 s.
+
+**The picker searches the field's own list.**
+- That's the list in `aria-controls`/`aria-owns`, or the one visible listbox, instead of reading the whole page several times per item. The field is kept between items.
+- An item with no option is given up once fresh results have stood still for 300 ms, or after 1.5 s with no change, instead of 5 s. The reply lists the options shown.
+- Picks run in chunks of 10 per call.
+
+**A real click that lands on the wrong element is stopped.** Its pointer, mouse and click events are cancelled before the page sees them, and the reply says so. Tested: a click on a "Schedule post" button while the target was another field did nothing.
+
+**Uploads wait for the caught file input** instead of sleeping 400 ms.
+
+Measured in the person's Chrome through the extension (local test page, 400 ms typeahead):
+
+| | Before | After |
+|---|---|---|
+| 9-step test post (saved flow) | 4.6 s | 3.5 s; in-page steps ~45 ms each |
+| `web_pick`, 14 countries, one with no match | ~0.65 s each, a miss 5 s | 8.1 s in all: ~0.5 s each (0.4 s of it the page's search), the miss ~1.5 s |
+
 ## web_do runs (Opus deciding)
 
 - **The person's Chrome, through the extension:** two goals (open HN "new", then the first story's comments), 2 actions and 4 decisions, 6.4 s in all.

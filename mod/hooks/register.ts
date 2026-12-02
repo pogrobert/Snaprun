@@ -1343,6 +1343,9 @@ let pageScriptFrom: Promise<string> | undefined
 /** The page script's VERSION, read from it: a page holding another copy gets a new one. */
 let scriptVersion = 0
 const WEB_QUIET_MS = 100
+/** Between steps that run inside the page: the step's own effect is checked
+ * first, then two frames and this much quiet (reads that go back to Claude keep 100). */
+const STEP_QUIET_MS = 40
 
 /** Snaprun's page script, from the helper (one script for every browser). */
 async function getPageScript($: EngineInterface): Promise<string> {
@@ -1718,7 +1721,11 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
     if (!r.ok) return r
     // The click reached something other than its target: say so, as an error.
     if (r.data?.extra?.startsWith('MISSED')) {
-      return { ok: false, text: `${what}: the click ${r.data.extra.slice(8)}, not the target. Whatever is there may have reacted; check the page below.\n${r.text}` }
+      const blocked = /\(blocked\)/.test(r.data.extra)
+      return {
+        ok: false,
+        text: `${what}: the click ${r.data.extra.slice(8)}, not the target. ${blocked ? 'It was stopped before the page saw it, so nothing happened.' : 'Whatever is there may have reacted; check the page below.'}\n${r.text}`,
+      }
     }
     const how = r.data?.how ? `: ${r.data.how}` : ''
     const extra = r.data?.extra ? `; ${r.data.extra}` : ''
@@ -1980,7 +1987,7 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
         if (typeof at === 'string') return { ok: false, text: at }
         items.push(expect(row.index))
         items.push(click(...at, `the ${row.role} "${clipText(row.name, 40)}"`))
-        items.push(js(`await new Promise(r => setTimeout(r, 400)); window.__snaprunCatch = false; if (__snaprun.hit && __snaprun.hit !== 'ok' && __snaprun.hit !== 'none') throw new Error('MISSED: the click landed on ' + __snaprun.hit); document.querySelector('input[aria-label="snaprun-upload"]') ? 'caught' : 'none'`))
+        items.push(js(`const caught = await __snaprun.waitFor(() => document.querySelector('input[aria-label="snaprun-upload"]'), 1500); window.__snaprunCatch = false; if (__snaprun.hit && __snaprun.hit !== 'ok' && __snaprun.hit !== 'none') throw new Error('MISSED: the click landed on ' + __snaprun.hit); caught ? 'caught' : 'none'`))
         how = ` through ${q.ref}`
       } else {
         items.push(js(`(() => { const f = document.querySelector('input[type=file]'); if (!f) return 'none'; f.setAttribute('aria-label', 'snaprun-upload'); return 'marked'; })()`))
@@ -2155,13 +2162,13 @@ async function webPick(
   const picked: string[] = []
   const missed: string[] = []
   // Through the extension or the pane: type, wait and click inside the page,
-  // eight items per call. A page that ignores that falls back to real input.
+  // ten items per call. A page that ignores that falls back to real input.
   const via: Via | undefined = (webBrowser === 'chrome' && !chromeDirect) || webBrowser === 'pane' ? (webBrowser as Via) : undefined
   let rest = items
   if (via) {
     rest = []
-    for (let k = 0; k < items.length; k += 8) {
-      const chunk = items.slice(k, k + 8)
+    for (let k = 0; k < items.length; k += 10) {
+      const chunk = items.slice(k, k + 10)
       $.ui.status(`Snaprun: picking ${k + 1}–${k + chunk.length} of ${items.length} in the page`)
       const run = await viaRun($, via, [{ op: 'pick', target: pageSpec(via, into), items: chunk }])
       const d = typeof run === 'string' ? undefined : run.details?.[0]
@@ -2245,7 +2252,7 @@ type PageRun = { done: number; failed?: number; why?: string; ms?: number[]; det
 async function viaRun($: EngineInterface, via: Via, ops: Record<string, unknown>[]): Promise<PageRun | string> {
   await getPageScript($)
   // The script check rides in the same call; only a page without it costs a read first.
-  const code = `(window.__snaprun && __snaprun.version === ${scriptVersion}) ? JSON.stringify(await __snaprun.run(${JSON.stringify(ops)}, ${WEB_QUIET_MS}, 3000)) : 'NOSCRIPT'`
+  const code = `(window.__snaprun && __snaprun.version === ${scriptVersion}) ? JSON.stringify(await __snaprun.run(${JSON.stringify(ops)}, ${STEP_QUIET_MS}, 3000)) : 'NOSCRIPT'`
   let r = await viaJs($, via, code)
   if (!r.ok && /not allowed on chrome|regular web page/i.test(r.text)) return 'this tab shows a browser page: open a web page first'
   if (r.ok && toolText(r.text).includes('NOSCRIPT')) {
@@ -2306,7 +2313,7 @@ async function webSteps(
       return { op: 'type', target: s('into') ? pageSpec(via, s('into')!) : undefined, text: s('type') ?? '', clear: step.clear !== false }
     if (step.pick !== undefined && s('into')) {
       const items = Array.isArray(step.pick) ? (step.pick as unknown[]).filter((x): x is string => typeof x === 'string') : s('pick') ? [s('pick')!] : []
-      return items.length <= 8 ? { op: 'pick', target: pageSpec(via, s('into')!), items } : undefined
+      return items.length <= 10 ? { op: 'pick', target: pageSpec(via, s('into')!), items } : undefined
     }
     if (s('wait_for')) return { op: 'wait_for', text: s('wait_for'), timeout: Number(step.timeout_ms) || 8000 }
     if (s('expect')) return { op: 'expect', text: s('expect') }
