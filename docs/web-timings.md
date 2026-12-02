@@ -231,7 +231,7 @@ From the scheduling session's report (8 real posts a day on Meta Business Suite,
    - Meta's editor had kept only the last paragraph of a caption, and the tool reported success.
    - Tested: a two-paragraph caption went in with real typing and was confirmed.
 2. **Name matching.**
-   - A choice's name includes its icons' alt text: `option "Facebook Meerlume"` against `option "Instagram meerlume"`.
+   - A choice's name includes its icons' alt text: `option "Facebook Acme"` against `option "Instagram acme"`.
    - Matching tries exact case first, then ignores case, then a prefix, then a part. Two different names that match only by ignoring case are refused with both listed, not guessed.
    - `expect` and `wait_for` are case-sensitive.
    - Lookups no longer overwrite the element list that refs point at. The old behaviour made a ref after an in-page step point at another element, the likely cause of `web_click` and `web_type` sending each other back on Meta's "Post to".
@@ -279,6 +279,31 @@ Left as they are:
 - Tested with a page that replaces the caption after a click: the run failed with "the field now shows NailsNative".
 
 **Errors** show the failing batch item's own message, not the other items' output (an "armed" from an earlier item had appeared as the error).
+
+## Native pickers, front tabs, uploads that don't block (Dec 7 field report, 2026-12-02)
+
+1. **No OS file picker opens.**
+   - On LinkedIn, an upload had caught the file input with the in-page press, which turned the catch off. A real-click fallback in the same batch then made the page open Finder's dialog.
+   - Now the real click runs only when the in-page press caught nothing, and with the catch armed.
+   - `armUpload()` catches the picker every way a page can open one:
+     - `input.click()` and `showPicker()`;
+     - a click that a `<label>` passes to its input (cancelled at capture);
+     - the File System Access `showOpenFilePicker()`, answered with a stand-in input whose files become file handles.
+   - A `<label>` that opens a file picker is listed as a button.
+   - Tested: an FSA picker, a hidden input clicked from a button, and a label all took the file, and no OS dialog opened.
+2. **Bringing Snaprun's tab to the front.**
+   - The extension has no tool for it. So Snaprun sets the page title to a one-time marker, and AppleScript selects the Chrome tab that shows it.
+   - This happens on `web_tabs select`, and before a real-input step that a background tab needs: a final action, typing into a rich editor or a spin field, a drag, or a click the page ignored inside it.
+   - It needs macOS permission for the Claude app to control Google Chrome (System Settings > Privacy & Security > Automation). Without it, Snaprun stays inside the page on background tabs and says how to enable it. Not yet tested: on this Mac, AppleScript got "Not authorized to send Apple events to Google Chrome" (-1743).
+3. **Final actions.** Only a button, link or menu item whose whole name is a commit word (Schedule, Post, Publish, Share, Send, Submit, Pay, Buy, Place order, Delete, Confirm, optionally with "now") counts. "Schedule post" (LinkedIn's clock icon), "Post to" and a "Schedule" tab no longer do.
+4. **Uploads don't block.** `web_upload` returns once the file is in the input, without waiting for the site to process it. `{"await": "<done text>"}` waits up to 90 s, so it can come just before the cover and the final Schedule while the caption, audience and schedule are filled meanwhile. The end-of-run read-back still catches a caption the site replaces when the upload finishes.
+5. **Repairs are judged by the effect.**
+   - A click repair succeeds when the control (or its renamed version) was clicked, or what it opens or toggles is already shown. YouTube's "Show more" became "Hide advanced settings" after it was opened.
+   - A typing repair succeeds when the field shows the text.
+6. **`wait_for` and `expect` also match element names,** not only page text (a button named "Uploaded cover image").
+7. **`scroll_to` searches open shadow roots,** which YouTube Studio's upload dialog is built from.
+8. **Icon text is added to every choice,** whatever its name came from (also `aria-labelledby` and `aria-label`, `svg title`, `data-icon-name`).
+9. **Refs belong to the tab they were read in.** After switching tabs, read the page again, or target by role and name.
 
 ## web_do runs (Opus deciding)
 

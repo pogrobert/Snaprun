@@ -11,7 +11,7 @@
 // (aria-labelledby, aria-label, <label>, alt, text, title, placeholder).
 (() => {
   // Bump with every change: a page holding an older copy gets this one.
-  const VERSION = 16;
+  const VERSION = 18;
   if (window.__snaprun && window.__snaprun.version === VERSION) return;
   // loadId: a new one per document, so the mod knows when a page has loaded since its last screenshot.
   const S = (window.__snaprun = { version: VERSION, els: [], last: performance.now(), loadId: Math.random().toString(36).slice(2, 9) });
@@ -85,6 +85,8 @@
     if (aria && aria in ARIA) return ARIA[aria];
     if (t === 'A' && el.hasAttribute('href')) return 'link';
     if (t === 'BUTTON' || t === 'SUMMARY') return 'button';
+    // A label that opens a file picker ("Upload from computer") is a button.
+    if (t === 'LABEL' && el.control && el.control.type === 'file') return 'button';
     if (/^H[1-6]$/.test(t)) return 'heading';
     if (t === 'DIALOG' && el.open) return 'dialog';
     if (el.hasAttribute('tabindex') && el.tabIndex >= 0 && t !== 'BODY' && t !== 'HTML') return 'button?';
@@ -96,7 +98,25 @@
     return n ? n.innerText || n.textContent : '';
   }).join(' '));
 
+  // Choices (options, tabs, menu items, toggles, buttons, links) get their
+  // icons' text too, whatever the name came from: Meta's "Post to" lists a
+  // Facebook Page "Acme" and an Instagram account "acme".
+  const CHOICES = ['option', 'menuitem', 'checkbox', 'radio', 'switch', 'tab', 'button', 'link', 'popup', 'cell'];
+  const iconText = (el) => {
+    const out = [];
+    for (const i of el.querySelectorAll('img[alt],[role=img][aria-label],svg[aria-label],svg title,i[aria-label],[data-icon-name]')) {
+      const t = flat(i.tagName === 'title' ? i.textContent : i.getAttribute('alt') || i.getAttribute('aria-label') || i.getAttribute('data-icon-name'));
+      if (t && t.length < 40) out.push(t);
+    }
+    return out;
+  };
   const nameOf = (el, role) => {
+    const base = baseName(el, role);
+    if (!base || !CHOICES.includes(role)) return base;
+    const icons = iconText(el).filter((t) => !base.toLowerCase().includes(t.toLowerCase()));
+    return icons.length ? cut(icons.join(' ') + ' ' + base, 100) : base;
+  };
+  const baseName = (el, role) => {
     const by = el.getAttribute('aria-labelledby');
     if (by) { const s = byIds(el, by); if (s) return s; }
     const al = flat(el.getAttribute('aria-label'));
@@ -122,14 +142,7 @@
       return cut(flat(el.innerText), 160);
     }
     const inner = flat(el.innerText);
-    if (inner) {
-      // Icon text that tells same-named choices apart (Meta's "Post to":
-      // a Facebook and an Instagram account both named "Meerlume").
-      const icons = [...el.querySelectorAll('img[alt],[role=img][aria-label],svg[aria-label]')]
-        .map((i) => flat(i.getAttribute('alt') || i.getAttribute('aria-label')))
-        .filter((t) => t && t.length < 40 && !inner.toLowerCase().includes(t.toLowerCase()));
-      return cut((icons.length ? icons.join(' ') + ' ' : '') + inner, 100);
-    }
+    if (inner) return cut(inner, 100);
     const icon = el.querySelector('img[alt],[aria-label],svg title');
     if (icon) return flat(icon.getAttribute('alt') || icon.getAttribute('aria-label') || icon.textContent);
     const own = flat(el.title || el.getAttribute('data-tooltip') || el.getAttribute('data-tip'));
@@ -475,7 +488,7 @@
   const inView = (el) => {
     const r = el.getBoundingClientRect();
     if (!(r.top >= 0 && r.top < innerHeight)) return false;
-    for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
+    for (let p = el.parentElement || (el.getRootNode() && el.getRootNode().host); p && p !== document.body; p = p.parentElement || (p.getRootNode() && p.getRootNode().host)) {
       const o = getComputedStyle(p).overflowY;
       if (o === 'visible') continue;
       const pr = p.getBoundingClientRect();
@@ -501,12 +514,20 @@
     return document.scrollingElement || document.documentElement;
   };
 
+  // Text, labels, placeholders and alt text, through open shadow roots too
+  // (YouTube Studio's upload dialog is built from them).
+  const allNodes = function* (root) {
+    const tw = (root.ownerDocument || root).createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+      yield n;
+      if (n.nodeType === 1 && n.shadowRoot) yield* allNodes(n.shadowRoot);
+    }
+  };
   S.find = (text, down) => {
     const want = text.toLowerCase();
     const vh = innerHeight;
     let best = null;
-    const tw = document.createTreeWalker(document.body || document, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
-    for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+    for (const n of allNodes(openModal() || document.body || document)) {
       let hay, el;
       if (n.nodeType === 3) { hay = n.data; el = n.parentElement; }
       else { hay = (n.getAttribute('aria-label') || '') + ' ' + (n.getAttribute('placeholder') || '') + ' ' + (n.getAttribute('alt') || ''); el = n; }
@@ -639,7 +660,7 @@
   // matched as the mod does (controls first; exact name or id, then prefix, then part).
   // Matches a name against [name, id, value] candidates: exact case first,
   // then exact ignoring case, then a prefix, then a part. Two different names
-  // that both match only by ignoring case ("Meerlume", "meerlume") are
+  // that both match only by ignoring case ("Acme", "acme") are
   // ambiguous: refused, not guessed.
   const matchName = (cands, wantRaw) => {
     const want = flat(wantRaw || '');
@@ -924,9 +945,17 @@
         detail = { picked: picked.length, missed };
         if (res === 'ok' && picked.length === 0 && missed.length) res = 'no-pick';
       } else if (st.op === 'wait_for' || st.op === 'expect') {
-        // Case counts: "Post to Meerlume" is not "Post to meerlume".
+        // Case counts: "Post to Acme" is not "Post to acme".
         const want = flat(st.text || '');
-        const seen = await S.waitFor(() => flat(document.body ? document.body.innerText : '').includes(want), st.op === 'expect' ? 1000 : st.timeout || 8000);
+        // The page's text, or an element's name ("Uploaded cover image" is a button's label).
+        let namesAt = 0;
+        const seen = await S.waitFor(() => {
+          if (flat(document.body ? document.body.innerText : '').includes(want)) return true;
+          const now = performance.now();
+          if (now - namesAt < 150) return false;
+          namesAt = now;
+          return S.snapshot(150, true).rows.some((r) => (r[2] || '').includes(want) || (r[3] || '').includes(want));
+        }, st.op === 'expect' ? 1000 : st.timeout || 8000);
         res = seen ? 'ok' : 'not-shown';
       } else if (st.op === 'key') {
         // A synthetic key on the focused element; 'no-effect' sends the mod to a real key press.
@@ -971,6 +1000,49 @@
     const kind = /\.(mp4|mov|m4v|webm|avi|mkv)$/.test(ext) ? 'video/' : /\.(jpe?g|png|gif|webp|heic|avif|bmp)$/.test(ext) ? 'image/' : /\.(mp3|wav|m4a|aac|ogg)$/.test(ext) ? 'audio/' : '';
     return acc.some((a) => a === ext || (kind && (a === kind + '*' || a.startsWith(kind))));
   };
+  // Before an upload button is pressed: catch the file input instead of
+  // letting the OS file picker open, whichever way the page opens it: the
+  // input's click() or showPicker(), a click a label passes to the input, or
+  // the File System Access picker (answered with a stand-in input).
+  S.armUpload = () => {
+    S.clearUploadMarks();
+    const catchIt = (input) => {
+      window.__snaprunCatch = false;
+      input.setAttribute('aria-label', 'snaprun-upload');
+      if (!input.isConnected) { input.style.display = 'none'; document.body.appendChild(input); }
+    };
+    if (!window.__snaprunArmed) {
+      const orig = HTMLInputElement.prototype.click;
+      const pick = HTMLInputElement.prototype.showPicker;
+      HTMLInputElement.prototype.click = function () { if (this.type === 'file' && window.__snaprunCatch) return catchIt(this); return orig.call(this); };
+      if (pick) HTMLInputElement.prototype.showPicker = function () { if (this.type === 'file' && window.__snaprunCatch) return catchIt(this); return pick.call(this); };
+      document.addEventListener('click', (e) => {
+        const t = e.composedPath ? e.composedPath()[0] : e.target;
+        if (window.__snaprunCatch && t && t.tagName === 'INPUT' && t.type === 'file') { e.preventDefault(); catchIt(t); }
+      }, true);
+      if (window.showOpenFilePicker) {
+        const fsPick = window.showOpenFilePicker;
+        window.showOpenFilePicker = function (opts) {
+          if (!window.__snaprunCatch) return fsPick.apply(this, arguments);
+          const input = document.createElement('input');
+          input.type = 'file';
+          if (opts && opts.multiple) input.multiple = true;
+          const acc = ((opts && opts.types) || []).flatMap((t) => Object.entries(t.accept || {}).flatMap(([mime, exts]) => [mime, ...[].concat(exts)]));
+          if (acc.length) input.accept = acc.join(',');
+          catchIt(input);
+          return new Promise((resolve) => input.addEventListener('change', () => resolve([...input.files].map((f) => ({
+            kind: 'file', name: f.name, getFile: async () => f, isSameEntry: async () => false,
+            queryPermission: async () => 'granted', requestPermission: async () => 'granted',
+          }))), { once: true }));
+        };
+      }
+      window.__snaprunArmed = true;
+    }
+    window.__snaprunCatch = true;
+    return 'armed';
+  };
+  S.disarmUpload = () => { window.__snaprunCatch = false; return 'disarmed'; };
+
   S.clearUploadMarks = () => document.querySelectorAll('input[aria-label="snaprun-upload"]').forEach((i) => i.removeAttribute('aria-label'));
   S.markUpload = (fileName) => {
     S.clearUploadMarks();

@@ -378,7 +378,8 @@ const WEB_TOOLS: {
     name: 'web_tabs',
     description:
       "Lists the browser's tabs (the current one is marked *), or switches to one (select, with its " +
-      '1-based index), opens a new one (new, with an optional url) or closes one (close; the current tab when no index).',
+      '1-based index; in the person\'s Chrome it is also brought to the front, which needs macOS permission to control ' +
+      'Google Chrome; refs belong to the tab they were read in, so read again after switching), opens a new one (new, with an optional url) or closes one (close; the current tab when no index).',
     method: 'POST',
     properties: {
       action: { type: 'string', enum: ['list', 'select', 'new', 'close'] },
@@ -1587,6 +1588,41 @@ function parseTabs(via: Via, text: string): TabInfo[] {
   }
 }
 
+/** Brings Snaprun's tab to the front in the person's Chrome. The extension
+ * has no tool for it, so the page's title is set to a one-time marker and
+ * AppleScript selects the tab that shows it (macOS asks once to allow
+ * controlling Google Chrome). Real clicks and typing only reach that tab. */
+async function chromeFront($: EngineInterface): Promise<boolean> {
+  const marker = `snaprun-front-${Date.now().toString(36)}`
+  const set = await viaJs($, 'chrome', `(() => { window.__snaprunTitle = document.title; document.title = ${JSON.stringify(marker)}; return 'set' })()`)
+  if (!/set/.test(set.text)) return false
+  await $.clock.sleep(80)
+  const script = [
+    'tell application "Google Chrome"',
+    'repeat with w in windows',
+    'set i to 0',
+    'repeat with t in tabs of w',
+    'set i to i + 1',
+    `if title of t is "${marker}" then`,
+    'set active tab index of w to i',
+    'set index of w to 1',
+    'return "ok"',
+    'end if',
+    'end repeat',
+    'end repeat',
+    'return "none"',
+    'end tell',
+  ]
+  const out = await run($, ['/usr/bin/osascript', ...script.flatMap(l => ['-e', l])])
+  await viaJs($, 'chrome', `(() => { if (window.__snaprunTitle !== undefined) document.title = window.__snaprunTitle; return 1 })()`)
+  const ok = (out ?? '').trim() === 'ok'
+  if (ok) {
+    viaState.chrome.hidden = false
+    viaState.chrome.frontCheckedAt = Date.now()
+  }
+  return ok
+}
+
 /** The extension acts only in this session's tab group: pick (or make) a tab there. */
 async function viaEnsureTab($: EngineInterface, via: Via): Promise<string | undefined> {
   const s = viaState[via]
@@ -1899,12 +1935,21 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
       // land scaled or not at all). Click inside the page instead, except a
       // final action, which must be real: then say why it can't be done here.
       if (st.hidden) {
-        if (!row || typeof row === 'string') return { ok: false, text: `${what}: this tab is in the background, where clicks by position miss. Switch to it in Chrome first.` }
-        if (FINAL_ACTION.test(row.name) && row.role !== 'tab' && row.role !== 'radio') return { ok: false, text: `${what}: this tab is in the background (Chrome shows another tab), where real clicks miss. Switch to it in Chrome, or do the final step in the tab that is in front.` }
+        if ((!row || typeof row === 'string') && !(await chromeFront($)))
+          return { ok: false, text: `${what}: this tab is in the background, where clicks by position miss, and it could not be brought to the front. Switch to it in Chrome first.` }
+        if (row && typeof row !== 'string' && isFinal(row.role, row.name)) {
+          // A final action must be a real click: bring the tab to the front first.
+          if (!(await chromeFront($))) return { ok: false, text: `${what}: this tab is in the background (Chrome shows another tab), where real clicks miss, and it could not be brought to the front (allow controlling Google Chrome in macOS Settings > Privacy > Automation). Switch to it in Chrome.` }
+        }
+      }
+      if (st.hidden && row && typeof row !== 'string') {
         const pressed = await viaJs($, via, `JSON.stringify(await __snaprun.run([{ op: 'click', target: { index: ${row.index} } }], ${STEP_QUIET_MS}, 3000))`)
-        if (!/"done":1/.test(toolText(pressed.text))) return { ok: false, text: `${what}: in a background tab, where only in-page clicks work, and that click did nothing: ${toolText(pressed.text).slice(0, 160)}` }
-        const after = await viaRead($, via, false)
-        return after.ok ? { ok: true, text: `Clicked ${what} inside the page (background tab) (${Date.now() - t0} ms)\n${after.text}` } : after
+        if (/"done":1/.test(toolText(pressed.text))) {
+          const after = await viaRead($, via, false)
+          return after.ok ? { ok: true, text: `Clicked ${what} inside the page (background tab) (${Date.now() - t0} ms)\n${after.text}` } : after
+        }
+        // The page ignored a click inside it: bring the tab to the front for a real one.
+        if (!(await chromeFront($))) return { ok: false, text: `${what}: in a background tab, where only in-page clicks work, and that click did nothing; the tab could not be brought to the front. Switch to it in Chrome first.` }
       }
       const watch = row && typeof row !== 'string' ? [expect(row.index)] : []
       // Just before the click, in the same batch: stop if the element moved or
@@ -1938,12 +1983,15 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
         if (st.hidden) {
           const typed = await viaJs($, via, `JSON.stringify(await __snaprun.run([{ op: 'type', target: { index: ${row.index} }, text: ${JSON.stringify(text)}, clear: ${q.clear === '1'} }], ${STEP_QUIET_MS}, 3000))`)
           const out = toolText(typed.text)
-          if (!/"done":1/.test(out)) {
-            const why = /needs-real/.test(out) ? 'this field (a rich editor or a spin field) needs real typing' : `typing inside the page did not land (${out.slice(0, 120)})`
-            return { ok: false, text: `Typing into ${q.ref}: this tab is in the background, and ${why}, which Chrome only sends to the tab in front. Switch to it in Chrome first.` }
+          if (/"done":1/.test(out)) {
+            const after = await viaRead($, via, false)
+            return after.ok ? { ok: true, text: `Typed "${shown}" into ${q.ref} inside the page (background tab) (${Date.now() - t0} ms)\n${after.text}` } : after
           }
-          const after = await viaRead($, via, false)
-          return after.ok ? { ok: true, text: `Typed "${shown}" into ${q.ref} inside the page (background tab) (${Date.now() - t0} ms)\n${after.text}` } : after
+          // A rich editor or a spin field needs real keys: bring the tab to the front.
+          if (!(await chromeFront($))) {
+            const why = /needs-real/.test(out) ? 'this field (a rich editor or a spin field) needs real typing' : `typing inside the page did not land (${out.slice(0, 120)})`
+            return { ok: false, text: `Typing into ${q.ref}: this tab is in the background, and ${why}, which Chrome only sends to the tab in front; it could not be brought to the front (allow controlling Google Chrome in macOS Settings > Privacy > Automation). Switch to it in Chrome.` }
+          }
         }
         // A spin field (hours, minutes, AM/PM): step with arrow keys from its value.
         if (row.states.split(' ').includes('spin')) {
@@ -2066,8 +2114,11 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
       const pick = tabs[index - 1]
       if (action === 'select') {
         if (!pick) return { ok: false, text: `No tab ${q.index}; there are ${tabs.length}.` }
-        if (via === 'chrome') s.tab = pick.id
-        else await callTool($, `${VIA[via].prefix}tabs_select`, { tabId: pick.id })
+        if (via === 'chrome') {
+          s.tab = pick.id
+          // Also in Chrome itself, so real clicks and typing reach it.
+          if (q.front !== '0') await chromeFront($)
+        } else await callTool($, `${VIA[via].prefix}tabs_select`, { tabId: pick.id })
         const r = await viaRead($, via, true)
         return r.ok ? { ok: true, text: `Switched to tab ${index}\n${r.text}` } : r
       }
@@ -2090,7 +2141,7 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
       return { ok: false, text: 'tabs action is list, select, new or close' }
     }
     case '/web/drag': {
-      if (st.hidden) return { ok: false, text: 'Dragging: this tab is in the background, where Chrome does not deliver real mouse input. Switch to it in Chrome first.' }
+      if (st.hidden && !(await chromeFront($))) return { ok: false, text: 'Dragging: this tab is in the background, where Chrome does not deliver real mouse input, and it could not be brought to the front. Switch to it in Chrome first.' }
       let sx: number, sy: number, ex: number, ey: number
       let what = ''
       if (q.ref) {
@@ -2135,54 +2186,61 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
       // ref's own input, or the one the page creates and .click()s when its
       // upload button is pressed (caught, so no native picker opens), or the
       // page's first.
-      const items: { name: string; input: Record<string, unknown> }[] = []
       let how = ''
+      const marked = `document.querySelector('input[aria-label="snaprun-upload"]')`
       if (q.ref) {
         const row = viaRow(via, q.ref)
         if (typeof row === 'string') return { ok: false, text: row }
         const el = `__snaprun.els[${row.index}]`
-        items.push(
+        // The ref is the file input (or labels it): mark it. Else arm the
+        // catch (no OS file picker can open: see armUpload) and press the
+        // button inside the page, which works in background tabs too.
+        const first = await viaBatch($, via, [
           js(
-            `(() => { __snaprun.clearUploadMarks(); const e = ${el}; const f = e && e.type === 'file' ? e : e && e.control && e.control.type === 'file' ? e.control : null; ` +
-              `if (f) { f.setAttribute('aria-label', 'snaprun-upload'); return 'direct'; } ` +
-              `if (!window.__snaprunArmed) { const orig = HTMLInputElement.prototype.click; const pick = HTMLInputElement.prototype.showPicker; ` +
-              `const catchIt = (input) => { window.__snaprunCatch = false; input.setAttribute('aria-label', 'snaprun-upload'); if (!input.isConnected) { input.style.display = 'none'; document.body.appendChild(input); } }; ` +
-              `HTMLInputElement.prototype.click = function () { if (this.type === 'file' && window.__snaprunCatch) return catchIt(this); return orig.call(this); }; ` +
-              `if (pick) HTMLInputElement.prototype.showPicker = function () { if (this.type === 'file' && window.__snaprunCatch) return catchIt(this); return pick.call(this); }; ` +
-              `window.__snaprunArmed = true; } window.__snaprunCatch = true; return 'armed'; })()`,
+            `(() => { const e = ${el}; const f = e && e.type === 'file' ? e : e && e.control && e.control.type === 'file' ? e.control : null; ` +
+              `if (f) { __snaprun.clearUploadMarks(); f.setAttribute('aria-label', 'snaprun-upload'); return 'caught'; } return __snaprun.armUpload(); })()`,
           ),
-        )
-        // The page's own click handler opens the file input; a click inside the
-        // page reaches it as a real one does (the picker is caught either way),
-        // and works in a background tab too. Real clicks only as a fallback.
-        items.push(js(`await __snaprun.press(__snaprun.els[${row.index}]); const caught = await __snaprun.waitFor(() => document.querySelector('input[aria-label="snaprun-upload"]'), 1500); caught ? 'caught' : 'none'`))
-        if (!st.hidden) {
+          js(`${marked} ? 'caught' : (await __snaprun.press(${el}), (await __snaprun.waitFor(() => ${marked}, 1500)) ? 'caught' : 'none')`),
+        ])
+        if (!/caught/.test(first.text)) {
+          // The page ignored a click inside it: a real click, with the catch
+          // still armed, so the picker is caught here too. Only in the tab in
+          // front, which a background tab is brought to first.
+          if (st.hidden && !(await chromeFront($))) {
+            await viaJs($, via, '__snaprun.disarmUpload()')
+            return { ok: false, text: `Uploading through ${q.ref}: the button ignored a click inside the page, and this tab is in the background, where real clicks miss. Switch to it in Chrome first.` }
+          }
           const at = await freshPoint(q.ref, row)
           if (typeof at === 'string') return { ok: false, text: at }
-          items.push(js(`document.querySelector('input[aria-label="snaprun-upload"]') ? (window.__snaprunCatch = false, 'caught') : 'not yet'`))
-          items.push(expect(row.index))
-          items.push(click(...at, `the ${row.role} "${clipText(row.name, 40)}"`))
-          items.push(js(`const caught = await __snaprun.waitFor(() => document.querySelector('input[aria-label="snaprun-upload"]'), 1500); window.__snaprunCatch = false; if (__snaprun.hit && __snaprun.hit !== 'ok' && __snaprun.hit !== 'none') throw new Error('MISSED: the click landed on ' + __snaprun.hit); caught ? 'caught' : 'none'`))
+          const second = await batch([
+            js('__snaprun.armUpload()'),
+            expect(row.index),
+            click(...at, `the ${row.role} "${clipText(row.name, 40)}"`),
+            js(`const caught = await __snaprun.waitFor(() => ${marked}, 1500); __snaprun.disarmUpload(); if (__snaprun.hit && __snaprun.hit !== 'ok' && __snaprun.hit !== 'none') throw new Error('MISSED: the click landed on ' + __snaprun.hit); caught ? 'caught' : 'none'`),
+          ])
+          if (!/caught/.test(second.text)) {
+            await viaJs($, via, '__snaprun.disarmUpload()')
+            return { ok: false, text: `No file input appeared when ${q.ref} was clicked, and no file picker was opened. Try another upload button, or web_upload with no ref to use the page's file input that fits the file.` }
+          }
         }
         how = ` through ${q.ref}`
       } else {
         // The input whose accept fits the file: a video into the video input, an image into the cover's.
-        items.push(js(`__snaprun.markUpload(${JSON.stringify((paths[0] ?? '').split('/').pop() ?? '')})`))
+        const m = await viaJs($, via, `__snaprun.markUpload(${JSON.stringify((paths[0] ?? '').split('/').pop() ?? '')})`)
+        if (!/marked/.test(m.text)) return { ok: false, text: 'No file input on the page fits this file. Give the upload button\'s ref.' }
       }
-      items.push({ name: 'find', input: { query: 'snaprun-upload file input' } })
-      const found = await batch(items)
-      if (!found.ok) return { ok: false, text: `Could not reach the file input: ${toolText(found.text).slice(0, 300)}` }
-      // A button whose click opened a real picker (a <label>, a plain input) can't be caught here.
-      const line = found.text.split('\n').find(l => /ref_\d+ file-input/.test(l) && /snaprun-upload/.test(l)) ??
-        found.text.split('\n').find(l => /ref_\d+ file-input/.test(l))
+      const found = await viaBatch($, via, [{ name: 'find', input: { query: 'snaprun-upload file input' } }])
+      const line = found.text.split('\n').find(l => /ref_\d+ file-input/.test(l) && /snaprun-upload/.test(l))
       const ref = line ? /(ref_\d+)/.exec(line)?.[1] : undefined
-      if (!ref) return { ok: false, text: `No file input appeared${q.ref ? ` when ${q.ref} was clicked` : ' on the page'}. Try the upload button's ref, or web_snapshot.` }
+      if (!ref) return { ok: false, text: `The file input was caught but the extension could not find it: ${toolText(found.text).slice(0, 200)}` }
       const up = await callTool($, `${VIA[via].prefix}file_upload`, { ref, paths, ...viaTab(via) })
       if (!up.ok) return { ok: false, text: `Upload failed: ${toolText(up.text)}` }
-      // The mark has done its job: take it off, so the input reads as itself.
-      const r = await viaRead($, via, true, (await viaBatch($, via, readItems(via, true, '__snaprun.clearUploadMarks();'))).text)
+      // Non-blocking: the site processes the file on its own; the next steps
+      // (caption, audience, schedule) can go on meanwhile. Wait for the
+      // upload's done marker (a step {"await": "..."}) only before what needs it.
+      const r = await viaRead($, via, false, (await viaBatch($, via, readItems(via, false, '__snaprun.clearUploadMarks();'))).text)
       const names = paths.map(p => p.split('/').pop()).join(', ')
-      return r.ok ? { ok: true, text: `Uploaded ${names}${how} (${Date.now() - t0} ms in all)\n${r.text}` } : r
+      return r.ok ? { ok: true, text: `Uploaded ${names}${how} (${Date.now() - t0} ms; the site may still be processing it)\n${r.text}` } : r
     }
     case '/web/dialog':
       return {
@@ -2285,8 +2343,8 @@ const CONTROL_ROLES = new Set([...TAPPABLE, ...TEXT_ROLES, 'select', 'slider', '
 
 /** The element a target names on this screen: a ref (e12), `role "name"`, or a
  * name. Controls first; exact name (or id) over a prefix over a part. */
-/** Names two or more elements match only by ignoring case ("Meerlume",
- * "meerlume"): such a target is refused, not guessed. */
+/** Names two or more elements match only by ignoring case ("Acme",
+ * "acme"): such a target is refused, not guessed. */
 let lastAmbiguous: string[] | undefined
 
 function findTarget(screen: string, target: string): Element | undefined {
@@ -2501,8 +2559,14 @@ async function viaRun($: EngineInterface, via: Via, ops: Record<string, unknown>
   return `the steps stopped without a result: ${raw.slice(0, 200)}`
 }
 
-/** Names of final, outward actions: always a real click, never in-page. */
-const FINAL_ACTION = /^(schedule|post|publish|share|send|submit|pay|buy|place order|delete|confirm)\b/i
+/** Names of final, outward actions: the whole name a commit word (optionally
+ * "now"), so "Schedule post" (a clock icon that opens a dialog), "Post to"
+ * and a "Schedule" tab don't count. Always a real click, never in-page. */
+const FINAL_ACTION = /^(schedule|post|publish|share|send|submit|pay|buy|place order|delete|confirm)( now)?$/i
+const FINAL_ROLES = new Set(['button', 'link', 'menuitem'])
+function isFinal(role: string | undefined, name: string): boolean {
+  return FINAL_ACTION.test(name.trim()) && (role === undefined || FINAL_ROLES.has(role))
+}
 
 /** Runs written steps back to back, each checked; stops at the first that fails. */
 async function webSteps(
@@ -2546,12 +2610,18 @@ async function webSteps(
     const step = steps[i]!
     const goal = stepGoal(step)
     const label = (str(step.click) ?? '').replace(/^[a-z]+\s+"/i, '').replace(/"$/, '')
-    if (!repair || !goal || FINAL_ACTION.test(label) || signal?.aborted || /ambiguous|matches several/.test(why)) return false
+    const role = /^([a-z]+)\s+"/i.exec(str(step.click) ?? '')?.[1]?.toLowerCase()
+    if (!repair || !goal || isFinal(role, label) || signal?.aborted || /ambiguous|matches several/.test(why)) return false
     log.push(`${i + 1}. ${describeStep(step)}: ${why}; asking ${repair.decider.name} to do this step`)
     $.ui.status(`Snaprun: repairing step ${i + 1}`)
     const r = await runGoal($, {
       platform: 'web',
       goal,
+      success: step.click
+        ? 'that control (or its renamed version) has been clicked once, or what it opens or toggles is already shown on the page'
+        : step.type !== undefined
+          ? `the field shows "${(str(step.type) ?? '').slice(0, 80)}"`
+          : undefined,
       maxSteps: 4,
       decider: repair.decider,
       fallback: repair.fallback,
@@ -2559,7 +2629,10 @@ async function webSteps(
       signal,
       withScreen: false,
     })
-    if (!r.ok || r.acted.length === 0) {
+    // A click repair that acted and ran out of steps without giving up still
+    // did the step (YouTube's "Show more" became "Hide advanced settings").
+    const clickDone = !!step.click && !r.ok && r.acted.length > 0 && !/gave up|cancelled|No decision/.test(r.text)
+    if ((!r.ok && !clickDone) || r.acted.length === 0) {
       log.push(`   the repair did not work: ${firstLine(r.text).slice(0, 200)}`)
       return false
     }
@@ -2583,7 +2656,7 @@ async function webSteps(
   const pageOp = (step: StepSpec): Record<string, unknown> | undefined => {
     if (!via) return undefined
     const s = (k: string) => str(step[k])
-    if (s('click') && step.force !== true && step.trusted !== true && !FINAL_ACTION.test(pageSpec(via, s('click')!).name ?? ''))
+    if (s('click') && step.force !== true && step.trusted !== true && !isFinal(pageSpec(via, s('click')!).role, pageSpec(via, s('click')!).name ?? ''))
       return { op: 'click', target: pageSpec(via, s('click')!) }
     if (step.type !== undefined && step.submit !== true && step.trusted !== true)
       return { op: 'type', target: s('into') ? pageSpec(via, s('into')!) : undefined, text: s('type') ?? '', clear: step.clear !== false }
@@ -2592,6 +2665,7 @@ async function webSteps(
       return items.length <= 10 ? { op: 'pick', target: pageSpec(via, s('into')!), items } : undefined
     }
     if (s('wait_for')) return { op: 'wait_for', text: s('wait_for'), timeout: Number(step.timeout_ms) || 8000 }
+    if (s('await')) return { op: 'wait_for', text: s('await'), timeout: Number(step.timeout_ms) || 90000 }
     if (s('expect')) return { op: 'expect', text: s('expect') }
     if (s('key') && s('key')!.toLowerCase() !== 'dismiss') return { op: 'key', name: s('key') }
     if (step.dismiss) return { op: 'dismiss' }
@@ -2695,8 +2769,13 @@ async function webSteps(
       r = await webCall($, 'POST', '/web/dialog', { action: s('dialog') === 'dismiss' ? 'dismiss' : 'accept' })
     } else if (s('scroll_to')) {
       r = await webCall($, 'POST', '/web/scroll', { until: s('scroll_to') })
+    } else if (s('await')) {
+      const text = s('await')!
+      const w = await waitForScreen($, screen, sc => sc.includes(text), Number(step.timeout_ms) || 90000)
+      screen = w.screen
+      r = w.ok ? { ok: true, text: '' } : { ok: false, text: `the page did not show "${text}" in time` }
     } else if (s('wait_for') || s('expect')) {
-      // Case counts: "Post to Meerlume" is not "Post to meerlume".
+      // Case counts: "Post to Acme" is not "Post to acme".
       const text = (s('wait_for') ?? s('expect'))!
       const w = await waitForScreen($, screen, sc => sc.includes(text), s('wait_for') ? Number(step.timeout_ms) || 8000 : 1000)
       screen = w.screen
@@ -3285,7 +3364,9 @@ export const register: Register = (on, options) => {
         '{"click":"button \\"Next\\""}, {"type":"text","into":"textarea \\"Write…\\"","submit":false} (clears first unless ' +
         '"clear":false), {"key":"escape"}, {"dismiss":true}, {"pick":["Albania","Belgium"],"into":"field \\"Locations\\""}, ' +
         '{"upload":["/abs/video.mp4"],"via":"button \\"Add photo/video\\""}, {"navigate":"url"}, {"scroll_to":"text"}, ' +
-        '{"wait_for":"text","timeout_ms":8000}, {"expect":"text"}. save_as stores the steps (with {{name}} ' +
+        '{"wait_for":"text","timeout_ms":8000}, {"await":"upload done text"} (waits up to 90 s), {"expect":"text"}. ' +
+        'Uploads don\'t wait for the site to process the file: put the caption, audience, schedule and toggles right ' +
+        'after the upload and an await on its done marker just before the cover and the final Schedule. save_as stores the steps (with {{name}} ' +
         'placeholders) as a flow; flow plus vars replays one, e.g. tomorrow\'s post with a new caption ' +
         '(a list var fills a pick: vars {"countries": ["Albania", "Austria"]}). A step whose target is gone is ' +
         'done by the decision model for that step alone and the saved flow is patched (repair: false turns that ' +
