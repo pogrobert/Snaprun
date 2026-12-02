@@ -221,6 +221,44 @@ Tested in the person's Chrome through the extension, on the local test page:
 | Replay after a "redesign" renamed "Facebook only" to "Only Facebook" | 1 call, 11.2 s; Opus repaired the step in 4.7 s, and the flow was patched |
 | The next replay | 1 call, 2.5 s, no model call |
 
+## Fixes from the Dec 3–5 field report (2026-12-02)
+
+From the scheduling session's report (8 real posts a day on Meta Business Suite, LinkedIn, TikTok Studio, YouTube Studio), each reproduced on a local page and tested through the extension:
+
+1. **Typing that silently failed.**
+   - In-page typing no longer goes into rich editors (contenteditable, Lexical, Draft) or spin fields; it falls back to real typing.
+   - Everything typed, in the page or for real, is read back. A field that doesn't show what was typed is an error, never success.
+   - Meta's editor had kept only the last paragraph of a caption, and the tool reported success.
+   - Tested: a two-paragraph caption went in with real typing and was confirmed.
+2. **Name matching.**
+   - A choice's name includes its icons' alt text: `option "Facebook Meerlume"` against `option "Instagram meerlume"`.
+   - Matching tries exact case first, then ignores case, then a prefix, then a part. Two different names that match only by ignoring case are refused with both listed, not guessed.
+   - `expect` and `wait_for` are case-sensitive.
+   - Lookups no longer overwrite the element list that refs point at. The old behaviour made a ref after an in-page step point at another element, the likely cause of `web_click` and `web_type` sending each other back on Meta's "Post to".
+3. **Panels that scroll on their own.**
+   - A target that isn't on screen is searched for in the whole document (inside the open modal) and scrolled into view inside its panel.
+   - "In view" now means inside every clipping panel, not only the window.
+   - Plain scrolling moves the open dialog's own scroller.
+   - Tested: a button low in a scrolling dialog was clicked in one step.
+4. **Uploads go to the input whose `accept` fits the file:** a video into the video input, an image into the cover input. Old marks are cleared before and after each upload. Tested with both on one page.
+5. **Spin fields** (`spin` in the listing) are set by stepping with Up or Down from their value, for example "3 → 1: 2 × ArrowDown"; AM/PM toggles. The value is read back.
+6. **`web_record`.**
+   - A step after which the page shows nothing different isn't recorded.
+   - `steps` lists the recording, and `save` with `drop` leaves steps out by number.
+   - Save suggests variables for long texts and for dates and times left fixed, including inside `wait_for`.
+   - Save can run again on the same recording.
+7. **Smaller fixes.**
+   - **`web_drag`:** a real press, move and release, through the extension or over the DevTools protocol.
+   - **Unnamed toggles** take the text of the row they sit in.
+   - **Hidden 0×0 checkbox and switch inputs** are listed and clicked through their drawn track.
+   - **Busy text** ("Loading…") is checked at most every 100 ms instead of every third call, and up to 20 characters.
+   - **A click or drag by position right after a reload** reads the page once first, so it is scaled to the click frame.
+
+Left as they are:
+- **A slow first navigation from the new-tab page.** It uses the extension's own navigate, which waits for the page's load event (45 s once on LinkedIn); the extension refuses `about:blank` as a starting point.
+- **An app that shows a typed value but keeps another** (LinkedIn's time field against its summary line). A field read-back can't see that; an `expect` on the summary does.
+- **Spin-field stepping** is in the extension route only, not yet in Snaprun's own Chrome or the direct connection.
+
 ## web_do runs (Opus deciding)
 
 - **The person's Chrome, through the extension:** two goals (open HN "new", then the first story's comments), 2 actions and 4 decisions, 6.4 s in all.

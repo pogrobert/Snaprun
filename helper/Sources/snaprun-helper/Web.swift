@@ -546,6 +546,42 @@ final class Browser {
   /// Roles that are content, not controls: a click on them rarely does anything.
   static let notControls: Set<String> = ["heading", "text", "alert", "dialog"]
 
+  /// Presses at one point and drags to another (a slider, a cover frame picker), in eight moves.
+  func drag(ref: String?, x: Double?, y: Double?, toRef: String?, x2: Double?, y2: Double?, dx: Double?, dy: Double?, settle: Bool) throws -> String {
+    try act(settle: settle) {
+      var sx: Double, sy: Double
+      if let ref {
+        let r = try row(ref)
+        (sx, sy) = try point(ref, r)
+      } else if let x, let y {
+        (sx, sy) = (x, y)
+      } else {
+        throw HelperError("drag needs ref, or x and y, to start from")
+      }
+      var ex: Double, ey: Double
+      if let toRef {
+        let r = try row(toRef)
+        (ex, ey) = try point(toRef, r)
+      } else if let x2, let y2 {
+        (ex, ey) = (x2, y2)
+      } else {
+        (ex, ey) = (sx + (dx ?? 0), sy + (dy ?? 0))
+      }
+      let (cdp, s) = try connect()
+      try cdp.send("Input.dispatchMouseEvent", ["type": "mouseMoved", "x": sx, "y": sy], session: s)
+      try cdp.send("Input.dispatchMouseEvent", ["type": "mousePressed", "x": sx, "y": sy, "button": "left", "buttons": 1, "clickCount": 1], session: s)
+      for k in 1...8 {
+        let f = Double(k) / 8
+        try cdp.send(
+          "Input.dispatchMouseEvent",
+          ["type": "mouseMoved", "x": sx + (ex - sx) * f, "y": sy + (ey - sy) * f, "button": "left", "buttons": 1], session: s)
+        usleep(16_000)
+      }
+      try cdp.send("Input.dispatchMouseEvent", ["type": "mouseReleased", "x": ex, "y": ey, "button": "left", "buttons": 0, "clickCount": 1], session: s)
+      return "Dragged from \(Int(sx)),\(Int(sy)) to \(Int(ex)),\(Int(ey))"
+    }
+  }
+
   func click(ref: String?, x: Double?, y: Double?, count: Int, force: Bool = false, settle: Bool) throws -> String {
     try act(settle: settle) {
       if let ref {
@@ -662,6 +698,12 @@ final class Browser {
         try cdp.send("Input.insertText", ["text": text], session: s)
       } else if clear {
         try press("backspace")
+      }
+      // Read back what the field shows (before Return, which may clear it).
+      if let ref, !text.isEmpty, !submit, let index = try? row(ref).index,
+        let check = (try? eval("__snaprun.checkText(\(index), \(jsString(text)), \(clear))")) as? String, check != "ok"
+      {
+        throw HelperError("Typed into \(ref), but the field \(check): the text did not land as typed.")
       }
       if submit { try press("return") }
       let shown = text.count > 60 ? String(text.prefix(59)) + "…" : text

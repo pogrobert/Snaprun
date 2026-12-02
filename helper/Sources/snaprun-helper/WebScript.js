@@ -11,7 +11,7 @@
 // (aria-labelledby, aria-label, <label>, alt, text, title, placeholder).
 (() => {
   // Bump with every change: a page holding an older copy gets this one.
-  const VERSION = 12;
+  const VERSION = 15;
   if (window.__snaprun && window.__snaprun.version === VERSION) return;
   // loadId: a new one per document, so the mod knows when a page has loaded since its last screenshot.
   const S = (window.__snaprun = { version: VERSION, els: [], last: performance.now(), loadId: Math.random().toString(36).slice(2, 9) });
@@ -111,7 +111,8 @@
         c.querySelectorAll('select,textarea,option').forEach((x) => x.remove());
         return c.textContent;
       }).join(' ') : '';
-      return flat(labels) || flat(el.placeholder) || flat(el.getAttribute('aria-placeholder')) || flat(el.title);
+      const given = flat(labels) || flat(el.placeholder) || flat(el.getAttribute('aria-placeholder')) || flat(el.title);
+      return given || (['checkbox', 'switch', 'radio'].includes(role) ? rowText(el) : '');
     }
     if (t === 'IMG') return flat(el.alt || el.title);
     if (role === 'textarea') return flat(el.getAttribute('aria-placeholder') || el.getAttribute('data-placeholder') || el.title);
@@ -121,10 +122,28 @@
       return cut(flat(el.innerText), 160);
     }
     const inner = flat(el.innerText);
-    if (inner) return cut(inner, 100);
+    if (inner) {
+      // Icon text that tells same-named choices apart (Meta's "Post to":
+      // a Facebook and an Instagram account both named "Meerlume").
+      const icons = [...el.querySelectorAll('img[alt],[role=img][aria-label],svg[aria-label]')]
+        .map((i) => flat(i.getAttribute('alt') || i.getAttribute('aria-label')))
+        .filter((t) => t && t.length < 40 && !inner.toLowerCase().includes(t.toLowerCase()));
+      return cut((icons.length ? icons.join(' ') + ' ' : '') + inner, 100);
+    }
     const icon = el.querySelector('img[alt],[aria-label],svg title');
     if (icon) return flat(icon.getAttribute('alt') || icon.getAttribute('aria-label') || icon.textContent);
-    return flat(el.title || el.getAttribute('data-tooltip') || el.getAttribute('data-tip'));
+    const own = flat(el.title || el.getAttribute('data-tooltip') || el.getAttribute('data-tip'));
+    if (own || !['switch', 'checkbox', 'radio', 'button'].includes(role)) return own;
+    return rowText(el);
+  };
+
+  // An unnamed toggle: the text of the row it sits in (TikTok's "Disclose").
+  const rowText = (el) => {
+    for (let p = el.parentElement, k = 0; p && k < 3; p = p.parentElement, k++) {
+      const t = flat(p.innerText);
+      if (t) return cut(t, 60);
+    }
+    return '';
   };
 
   const valueOf = (el, role) => {
@@ -166,6 +185,8 @@
     if (el.required || a('aria-required') === 'true') s.push('required');
     if (el.readOnly || a('aria-readonly') === 'true') s.push('readonly');
     if (el === focused) s.push('focused');
+    // A spin field: set it by stepping, not typing.
+    if (el.getAttribute('role') === 'spinbutton') s.push('spin');
     return s.join(' ');
   };
 
@@ -183,6 +204,15 @@
       w = w.parent;
     }
     return { x, y, clip };
+  };
+
+  // Where an element shows: its own box, or for a hidden 0x0 input behind a
+  // drawn track (a switch, a checkbox), its parent's.
+  const shownRect = (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width * r.height >= 4 || !el.parentElement) return r;
+    const pr = el.parentElement.getBoundingClientRect();
+    return pr.width * pr.height >= 4 ? pr : r;
   };
 
   // The part of a rect inside the viewport (and its frame), or null.
@@ -216,9 +246,12 @@
     return modal;
   };
 
-  S.snapshot = (maxText) => {
+  // scratch: a read for a lookup, which must not replace S.els (the indexes
+  // the mod's refs point at); its elements come back in .els instead.
+  S.snapshot = (maxText, scratch) => {
     const t0 = performance.now();
-    S.els = [];
+    const els = [];
+    if (!scratch) S.els = els;
     const rows = [];
     const listed = new Set();
     const hidden = new Set(); // covered by something on top: their text isn't shown either
@@ -237,7 +270,13 @@
         if (r.width * r.height > vw * vh * 0.25) return;
       }
       if (!el.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true })) return;
-      const r = el.getBoundingClientRect();
+      let r = el.getBoundingClientRect();
+      let viaParent = false;
+      // A hidden 0x0 checkbox or switch input behind a drawn track: the track stands in.
+      if (r.width * r.height < 4 && ['checkbox', 'switch', 'radio'].includes(role) && el.parentElement) {
+        const pr = el.parentElement.getBoundingClientRect();
+        if (pr.width * pr.height >= 4) { r = pr; viaParent = true; }
+      }
       if (r.width * r.height < 4 && el !== focused) return;
       const part = visiblePart(r, box);
       if (!part) {
@@ -245,13 +284,13 @@
         if (r.bottom + box.y <= 0) above++; else below++;
         return;
       }
-      if (role !== 'heading' && role !== 'dialog' && role !== 'alert' && coverOf(el, part, box)) { covered++; hidden.add(el); return; }
+      if (!viaParent && role !== 'heading' && role !== 'dialog' && role !== 'alert' && coverOf(el, part, box)) { covered++; hidden.add(el); return; }
       const name = cut(nameOf(el, role), 160);
       if (!name && (role === 'link' || role === 'heading' || role === 'alert')) return;
       // A dialog's own text is listed under it (its name is only its heading).
       if (role !== 'dialog') listed.add(el);
-      S.els.push(el);
-      rows.push([S.els.length - 1, role, name, cut(flat(valueOf(el, role)), 200), idOf(el),
+      els.push(el);
+      rows.push([els.length - 1, role, name, cut(flat(valueOf(el, role)), 200), idOf(el),
         Math.round(r.left + box.x), Math.round(r.top + box.y), Math.round(r.width), Math.round(r.height),
         statesOf(el, role, focused, activeIds)]);
     };
@@ -345,15 +384,17 @@
       // Text under something else (a dialog, a banner) is not what a person sees.
       const part = visiblePart(r, box);
       if (!part || coverOf(b, part, box)) continue;
-      S.els.push(b);
+      els.push(b);
       texts++;
-      rows.push([S.els.length - 1, 'text', name, '', '', Math.round(r.left + box.x), Math.round(Math.max(r.top + box.y, box.clip.t)),
+      rows.push([els.length - 1, 'text', name, '', '', Math.round(r.left + box.x), Math.round(Math.max(r.top + box.y, box.clip.t)),
         Math.round(r.width), Math.round(r.height), '']);
     }
     rows.sort((a, b) => (Math.abs(a[6] - b[6]) < 4 ? a[5] - b[5] : a[6] - b[6]));
     const de = document.documentElement;
-    return { url: location.href, title: document.title, rows, above, below, covered, frames, vw, vh, modal: !!modal, load: S.loadId,
+    const out = { url: location.href, title: document.title, rows, above, below, covered, frames, vw, vh, modal: !!modal, load: S.loadId,
       scrollY: Math.round(scrollY), scrollH: Math.round(de.scrollHeight), ms: performance.now() - t0 };
+    if (scratch) Object.defineProperty(out, 'els', { value: els, enumerable: false });
+    return out;
   };
 
   // A read packed for a channel that may cut it short: ASCII only (other
@@ -374,12 +415,12 @@
     if (!el || !el.isConnected) return { error: 'gone' };
     const doc = el.ownerDocument;
     let box = frameBox(doc);
-    let r = el.getBoundingClientRect();
+    let r = shownRect(el);
     let part = visiblePart(r, box);
     if (!part || part.r - part.l < Math.min(r.width, 4) || part.b - part.t < Math.min(r.height, 4)) {
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       box = frameBox(doc);
-      r = el.getBoundingClientRect();
+      r = shownRect(el);
       part = visiblePart(r, box);
       if (!part) return { error: 'offscreen' };
     }
@@ -429,6 +470,36 @@
 
   // Scrolls to the first element whose text, label or placeholder contains
   // `text`, below the viewport top (down) or above its bottom (up).
+  // On screen and not clipped away by a panel that scrolls on its own.
+  const inView = (el) => {
+    const r = el.getBoundingClientRect();
+    if (!(r.top >= 0 && r.top < innerHeight)) return false;
+    for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) {
+      const o = getComputedStyle(p).overflowY;
+      if (o === 'visible') continue;
+      const pr = p.getBoundingClientRect();
+      if (r.bottom <= pr.top || r.top >= pr.bottom) return false;
+    }
+    return true;
+  };
+
+  // What plain scrolling should move: the open panel's own scroller, else the page.
+  S.scroller = () => {
+    const modal = openModal();
+    if (modal) {
+      let best = null, area = 0;
+      for (const el of [modal, ...modal.querySelectorAll('*')]) {
+        if (el.scrollHeight <= el.clientHeight + 4) continue;
+        const o = getComputedStyle(el).overflowY;
+        if (o !== 'auto' && o !== 'scroll') continue;
+        const r = el.getBoundingClientRect();
+        if (r.width * r.height > area) { area = r.width * r.height; best = el; }
+      }
+      if (best) return best;
+    }
+    return document.scrollingElement || document.documentElement;
+  };
+
   S.find = (text, down) => {
     const want = text.toLowerCase();
     const vh = innerHeight;
@@ -441,8 +512,8 @@
       if (!el || !hay.toLowerCase().includes(want) || !el.checkVisibility()) continue;
       const r = el.getBoundingClientRect();
       if (r.width < 1 || r.height < 1) continue;
-      if (r.top >= 0 && r.top < vh && (r.bottom <= vh || r.height > vh / 2)) return 'visible';
-      if (down ? r.top >= 0 : r.bottom <= vh) { if (!best || !down) best = el; if (down) break; }
+      if (inView(el) && (r.bottom <= vh || r.height > vh / 2)) return 'visible';
+      if (!inView(el) || (down ? r.top >= 0 : r.bottom <= vh)) { if (!best || !down) best = el; if (down) break; }
     }
     if (!best) return 'none';
     best.scrollIntoView({ block: 'center', behavior: 'instant' });
@@ -520,10 +591,12 @@
       if (el.getAttribute('role') === 'progressbar' && el.hasAttribute('aria-valuenow')) continue;
       if (shownHere(el)) return true;
     }
-    // The text check walks the scope: every third call.
-    if (busyTick++ % 3) return S.lastBusy || false;
+    // The text check walks the scope: at most every 100 ms.
+    const now = performance.now();
+    if (now - busyTick < 100) return S.lastBusy || false;
+    busyTick = now;
     S.lastBusy = false;
-    const found = document.evaluate(".//*[not(*)][string-length(normalize-space(.)) < 14][starts-with(normalize-space(.), 'Loading') or starts-with(normalize-space(.), 'Searching')]", scope, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+    const found = document.evaluate(".//*[not(*)][string-length(normalize-space(.)) < 20][starts-with(normalize-space(.), 'Loading') or starts-with(normalize-space(.), 'Searching')]", scope, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
     for (let i = 0; i < found.snapshotLength; i++) {
       if (shownHere(found.snapshotItem(i))) { S.lastBusy = true; break; }
     }
@@ -553,7 +626,7 @@
     const el = S.els[i];
     if (!el || !el.isConnected) throw new Error('MOVED: gone');
     const box = frameBox(el.ownerDocument);
-    const part = visiblePart(el.getBoundingClientRect(), box);
+    const part = visiblePart(shownRect(el), box);
     if (!part) throw new Error('MOVED: off screen');
     const cx = (part.l + part.r) / 2, cy = (part.t + part.b) / 2;
     if (Math.abs(cx - x) > 3 || Math.abs(cy - y) > 3) throw new Error('MOVED: now at ' + Math.round(cx) + ',' + Math.round(cy));
@@ -563,23 +636,76 @@
 
   // The element a target names: {index} from the last read, or {role, name}
   // matched as the mod does (controls first; exact name or id, then prefix, then part).
+  // Matches a name against [name, id, value] candidates: exact case first,
+  // then exact ignoring case, then a prefix, then a part. Two different names
+  // that both match only by ignoring case ("Meerlume", "meerlume") are
+  // ambiguous: refused, not guessed.
+  const matchName = (cands, wantRaw) => {
+    const want = flat(wantRaw || '');
+    const lw = want.toLowerCase();
+    const tiers = [
+      (c) => c.name === want || c.id === want,
+      (c) => c.name.toLowerCase() === lw || c.id.toLowerCase() === lw,
+      (c) => c.name.startsWith(want),
+      (c) => c.name.toLowerCase().startsWith(lw),
+      (c) => c.name.includes(want),
+      (c) => c.name.toLowerCase().includes(lw) || c.value.toLowerCase() === lw,
+    ];
+    for (let t = 0; t < tiers.length; t++) {
+      const hits = cands.filter(tiers[t]);
+      if (!hits.length) continue;
+      const names = [...new Set(hits.map((c) => c.name))];
+      if (t % 2 === 1 && names.length > 1) return { ambiguous: names.slice(0, 5) };
+      return { hit: hits[0] };
+    }
+    return {};
+  };
+  const NON_CONTROL = ['heading', 'text', 'alert', 'dialog'];
+
+  // A control found anywhere in the document, scrolled into view inside the
+  // panel that holds it: targets in panels that scroll on their own (YouTube's
+  // upload dialog, the Reel composer, a time list) are not on screen yet.
+  const locateAny = (spec) => {
+    const cands = [];
+    const scan = (root) => {
+      for (const el of root.querySelectorAll('*')) {
+        let role = roleOf(el);
+        if (role === 'button?') role = 'button';
+        if (role && (!spec.role || role === spec.role) && !NON_CONTROL.includes(role) && el.checkVisibility()) {
+          cands.push({ el, name: flat(nameOf(el, role)), id: idOf(el), value: '' });
+        }
+        if (el.shadowRoot) scan(el.shadowRoot);
+      }
+    };
+    scan(openModal() || document);
+    const m = matchName(cands, spec.name);
+    if (!m.hit) return m.ambiguous ? m : null;
+    m.hit.el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+    return m.hit.el;
+  };
+
   S.locate = (spec) => {
     if (spec && typeof spec.index === 'number' && !spec.role && !spec.name) {
       const el = S.els[spec.index];
       return el && el.isConnected ? el : null;
     }
-    const rows = S.snapshot(150).rows;
-    const want = flat(spec.name || '').toLowerCase();
-    const label = (r) => (r[2] || '').toLowerCase();
-    const control = (r) => !['heading', 'text', 'alert', 'dialog'].includes(r[1]);
-    const byRole = rows.filter((r) => !spec.role || r[1] === spec.role);
-    for (const pool of spec.role ? [byRole] : [byRole.filter(control), byRole]) {
-      const hit = pool.find((r) => label(r) === want || (r[4] || '').toLowerCase() === want) ||
-        pool.find((r) => label(r).startsWith(want)) ||
-        pool.find((r) => label(r).includes(want) || (r[3] || '').toLowerCase() === want);
-      if (hit) return S.els[hit[0]];
+    const snap = S.snapshot(150, true);
+    const toCand = (r) => ({ row: r, name: r[2] || '', id: r[4] || '', value: r[3] || '' });
+    const byRole = snap.rows.filter((r) => !spec.role || r[1] === spec.role).map(toCand);
+    for (const pool of spec.role ? [byRole] : [byRole.filter((c) => !NON_CONTROL.includes(c.row[1])), byRole]) {
+      const m = matchName(pool, spec.name);
+      if (m.ambiguous) { S.lastAmbiguous = m.ambiguous; return null; }
+      if (m.hit) return snap.els[m.hit.row[0]];
     }
-    return null;
+    const any = locateAny(spec);
+    if (any && any.ambiguous) { S.lastAmbiguous = any.ambiguous; return null; }
+    return any;
+  };
+
+  // For the mod: bring a target that isn't on screen into view (see locateAny).
+  S.reveal = (spec) => {
+    const el = locateAny(spec);
+    return el && !el.ambiguous ? 'revealed' : el && el.ambiguous ? 'ambiguous: ' + el.ambiguous.join(' | ') : 'none';
   };
 
   // Checks again on each change (at most once per 16 ms), not on a timer.
@@ -610,11 +736,11 @@
   S.press = async (el) => {
     const doc = el.ownerDocument, W = doc.defaultView;
     let box = frameBox(doc);
-    let part = visiblePart(el.getBoundingClientRect(), box);
+    let part = visiblePart(shownRect(el), box);
     if (!part) {
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       box = frameBox(doc);
-      part = visiblePart(el.getBoundingClientRect(), box);
+      part = visiblePart(shownRect(el), box);
       if (!part) return 'offscreen';
     }
     if (coverOf(el, part, box)) return 'covered';
@@ -637,6 +763,27 @@
     }
     return signature(el) !== before ? 'ok' : 'no-effect';
   };
+
+  // What a field shows now, against what was typed: 'ok', or what it shows.
+  // A rich editor's paragraphs and spaces are compared flattened; numbers by value.
+  S.checkText = (i, text, clear) => {
+    const el = i >= 0 ? S.els[i] : deepActive();
+    if (!el || !el.isConnected) return 'ok';
+    const field = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
+    let shows = field ? el.value : (el.innerText || '');
+    if (!shows && el.getAttribute) shows = el.getAttribute('aria-valuetext') || el.getAttribute('aria-valuenow') || '';
+    const a = flat(shows), b = flat(text);
+    if (a && b && !isNaN(a) && !isNaN(b) && Number(a) === Number(b)) return 'ok';
+    if (clear ? a === b : a.includes(b)) return 'ok';
+    return 'shows "' + cut(a, 80) + '"';
+  };
+
+  // A field the page script must not type into: rich editors (contenteditable,
+  // Lexical, Draft) keep their own model and may drop text typed this way,
+  // and spin fields step by keys.
+  const needsRealTyping = (el) =>
+    el.isContentEditable || !!el.closest('[contenteditable=""],[contenteditable=true],[data-lexical-editor]') ||
+    el.getAttribute('role') === 'spinbutton';
 
   // Typing with the browser's insertText command (input events editors accept),
   // over the old text when clear. 'failed' when the text did not land.
@@ -690,13 +837,14 @@
 
   const optionFor = (item, field) => {
     const want = flat(item).toLowerCase();
-    const rows = S.snapshot(150).rows.filter((r) => S.els[r[0]] !== field && !(r[9] || '').includes('disabled'));
+    const snap = S.snapshot(150, true);
+    const rows = snap.rows.filter((r) => snap.els[r[0]] !== field && !(r[9] || '').includes('disabled'));
     const roles = ['option', 'menuitem', 'checkbox', 'radio', 'cell', 'link', 'button'];
     const label = (r) => (r[2] || '').toLowerCase();
     for (const match of [(r) => label(r) === want || (r[4] || '').toLowerCase() === want, (r) => label(r).startsWith(want)]) {
       for (const role of roles) {
         const hit = rows.find((r) => r[1] === role && match(r));
-        if (hit) return S.els[hit[0]];
+        if (hit) return snap.els[hit[0]];
       }
     }
     return null;
@@ -715,14 +863,24 @@
       mark(i, 'start');
       let res = 'ok';
       let detail;
-      const find = (spec) => S.waitFor(() => S.locate(spec), 3000);
+      S.lastAmbiguous = null;
+      const find = (spec) => S.waitFor(() => S.locate(spec) || (S.lastAmbiguous ? 'AMBIG' : null), 3000).then((v) => (v === 'AMBIG' ? null : v));
       if (st.op === 'click') {
         const el = await find(st.target);
         res = el ? await S.press(el) : 'missing';
       } else if (st.op === 'type') {
         const el = st.target ? await find(st.target) : deepActive();
         if (!el) res = 'missing';
-        else res = await S.insert(el, st.text || '', st.clear !== false);
+        else if (needsRealTyping(el)) res = 'needs-real';
+        else {
+          res = await S.insert(el, st.text || '', st.clear !== false);
+          // The app's own model may undo it a frame later: read it back.
+          if (res === 'ok') {
+            await frame();
+            const shown = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ? el.value : el.innerText || '';
+            if (st.clear !== false ? flat(shown) !== flat(st.text || '') : !flat(shown).includes(flat(st.text || ''))) res = 'failed';
+          }
+        }
       } else if (st.op === 'pick') {
         const picked = [], missed = [];
         let field = null;
@@ -756,8 +914,9 @@
         detail = { picked: picked.length, missed };
         if (res === 'ok' && picked.length === 0 && missed.length) res = 'no-pick';
       } else if (st.op === 'wait_for' || st.op === 'expect') {
-        const want = flat(st.text || '').toLowerCase();
-        const seen = await S.waitFor(() => flat(document.body ? document.body.innerText : '').toLowerCase().includes(want), st.op === 'expect' ? 1000 : st.timeout || 8000);
+        // Case counts: "Post to Meerlume" is not "Post to meerlume".
+        const want = flat(st.text || '');
+        const seen = await S.waitFor(() => flat(document.body ? document.body.innerText : '').includes(want), st.op === 'expect' ? 1000 : st.timeout || 8000);
         res = seen ? 'ok' : 'not-shown';
       } else if (st.op === 'key') {
         // A synthetic key on the focused element; 'no-effect' sends the mod to a real key press.
@@ -783,12 +942,33 @@
         res = 'unknown-op';
       }
       if (detail) details[i] = detail;
+      if (res === 'missing' && S.lastAmbiguous) res = 'ambiguous: ' + S.lastAmbiguous.join(' | ');
       if (res !== 'ok') return { done: i, failed: i, why: res, ms, details };
       if (st.op !== 'wait_for' && st.op !== 'expect') await S.settle(quiet, cap);
       ms.push(Math.round(performance.now() - t0));
       mark(i, 'done');
     }
     return { done: steps.length, ms, details };
+  };
+
+  // Uploads: clear old marks, and with no button to click, mark the file
+  // input whose accept fits the file (a video into the video input, an image
+  // into the cover input). Returns 'marked' or 'none'.
+  const fits = (input, name) => {
+    const acc = (input.accept || '').toLowerCase().split(',').map((a) => a.trim()).filter(Boolean);
+    if (!acc.length) return true;
+    const ext = '.' + (name.split('.').pop() || '').toLowerCase();
+    const kind = /\.(mp4|mov|m4v|webm|avi|mkv)$/.test(ext) ? 'video/' : /\.(jpe?g|png|gif|webp|heic|avif|bmp)$/.test(ext) ? 'image/' : /\.(mp3|wav|m4a|aac|ogg)$/.test(ext) ? 'audio/' : '';
+    return acc.some((a) => a === ext || (kind && (a === kind + '*' || a.startsWith(kind))));
+  };
+  S.clearUploadMarks = () => document.querySelectorAll('input[aria-label="snaprun-upload"]').forEach((i) => i.removeAttribute('aria-label'));
+  S.markUpload = (fileName) => {
+    S.clearUploadMarks();
+    const inputs = [...document.querySelectorAll('input[type=file]')];
+    const input = inputs.find((i) => fits(i, fileName)) || (inputs.length === 1 ? inputs[0] : null);
+    if (!input) return 'none';
+    input.setAttribute('aria-label', 'snaprun-upload');
+    return 'marked';
   };
 
   // Settle state: ms since the last DOM change or scroll, finite animations running, busy.

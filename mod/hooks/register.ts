@@ -413,6 +413,31 @@ const WEB_TOOLS: {
     },
   },
   {
+    name: 'web_drag',
+    description:
+      'Drags with a real mouse: press on the element `ref` (or at x,y), move to `to_ref` (or x2,y2, or by dx,dy ' +
+      'pixels), release. For sliders, cover-frame pickers and reordering. Returns the settled page.',
+    method: 'POST',
+    properties: {
+      ref: { type: 'string', description: 'Where to press: an element from web_snapshot.' },
+      x: { type: 'number' },
+      y: { type: 'number' },
+      to_ref: { type: 'string', description: 'Where to release: an element.' },
+      x2: { type: 'number' },
+      y2: { type: 'number' },
+      dx: { type: 'number', description: 'Or move by this many pixels across.' },
+      dy: { type: 'number', description: 'And down.' },
+    },
+    route: i => {
+      if (!str(i.ref) && !(str(i.x) && str(i.y))) return 'Give ref, or x and y, to start from.'
+      if (!str(i.to_ref) && !(str(i.x2) && str(i.y2)) && !str(i.dx) && !str(i.dy)) return 'Give to_ref, x2 and y2, or dx/dy.'
+      return {
+        path: '/web/drag',
+        query: { ref: str(i.ref), x: str(i.x), y: str(i.y), to_ref: str(i.to_ref), x2: str(i.x2), y2: str(i.y2), dx: str(i.dx), dy: str(i.dy) },
+      }
+    },
+  },
+  {
     name: 'web_dialog',
     description:
       'Answers the alert, confirm or prompt open on the page (web_snapshot shows it; the page is blocked until it is ' +
@@ -1552,7 +1577,12 @@ async function viaEnsureTab($: EngineInterface, via: Via): Promise<string | unde
   if (via === 'pane' || s.tab !== undefined) return undefined
   const ctx = await callTool($, 'mcp__claude-in-chrome__tabs_context_mcp', { createIfEmpty: true })
   if (!ctx.ok) return `Claude in Chrome: ${ctx.text}`
-  s.tab = parseTabs(via, ctx.text).at(-1)?.id
+  const tab = parseTabs(via, ctx.text).at(-1)
+  s.tab = tab?.id
+  // A fresh tab shows the new-tab page, where no script runs: the first
+  // navigation then uses the extension's own navigate, which waits for the
+  // page's load event (the extension refuses about:blank as a starting page).
+  if (tab?.url) s.url = tab.url
   return s.tab === undefined ? `Claude in Chrome gave no tab: ${toolText(ctx.text).slice(0, 200)}` : undefined
 }
 
@@ -1726,6 +1756,10 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
     if (!settle) return { ok: true, text: `${what} (${Date.now() - t0} ms)\n` }
     const r = await viaRead($, via, true, batch.text)
     if (!r.ok) return r
+    // What was typed is not what the field shows: an error, never success.
+    if (r.data?.extra?.startsWith('TEXT-MISMATCH')) {
+      return { ok: false, text: `${what}, but ${r.data.extra.slice(14)}: the text did not land as typed. Check the field, or type it again.\n${r.text}` }
+    }
     // The click reached something other than its target: say so, as an error.
     if (r.data?.extra?.startsWith('MISSED')) {
       const blocked = /\(blocked\)/.test(r.data.extra)
@@ -1742,8 +1776,11 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
   // (see ViaState.frames). Each click batch starts with a tiny screenshot, so
   // the frame in force is known; the first click at a page size learns it.
   const st = viaState[via]
+  const needsFrame = path === '/web/click' || path === '/web/type' || path === '/web/upload' || path === '/web/drag'
+  // A click or drag by position before any read (the mod just reloaded): read
+  // once to learn the page size, which the click frame is scaled by.
+  if (needsFrame && !st.vw) await viaRead($, via, false)
   const sizeKey = `${st.vw}x${st.vh}`
-  const needsFrame = path === '/web/click' || path === '/web/type' || path === '/web/upload'
   if (needsFrame && st.vw && !st.frames.has(sizeKey)) {
     const shot = await callTool($, `${VIA[via].prefix}computer`, { action: 'screenshot', scale: 0.1, ...viaTab(via) })
     const f = frameOf(shot.text)
@@ -1752,6 +1789,8 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
   const frame = st.frames.get(sizeKey)
   const sx = frame && st.vw ? frame.w / st.vw : 1
   const sy = frame && st.vh ? frame.h / st.vh : 1
+  const sx_ = sx
+  const sy_ = sy
   const click = (x: number, y: number, what: string, double = false) => ({
     name: 'computer',
     input: {
@@ -1789,7 +1828,7 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
   const js = (text: string) => ({ name: 'javascript_tool', input: { action: 'javascript_exec', text } })
   // The pane wants a fresh screenshot before a click by position; give it one and retry.
   const batch = async (items: { name: string; input: Record<string, unknown> }[]) => {
-    const clicks = items.some(i => i.name === 'computer' && /click/.test(String(i.input.action)))
+    const clicks = items.some(i => i.name === 'computer' && /click|drag/.test(String(i.input.action)))
     // A screenshot only after a page load or a size change: it sets the click
     // frame, and the extension drops clicks in a tab until it has had one.
     const shot = clicks && (st.shotLoad !== st.loadId || st.shotSize !== sizeKey || !st.frames.has(sizeKey) || !st.loadId)
@@ -1856,6 +1895,27 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
           const before = `const c = __snaprun.choose(${row.index}, ${JSON.stringify(text)}); if (c.error) return ${M} + ':error ' + c.error; extra = 'chose ' + c.chose;`
           return finish(`Chose "${shown}" in ${q.ref}`, await batch([...readItems(via, true, before)]))
         }
+        // A spin field (hours, minutes, AM/PM): step with arrow keys from its value.
+        if (row.states.split(' ').includes('spin')) {
+          const now = row.value.trim()
+          const want = text.trim()
+          let keyName = ''
+          let times = 0
+          if (want !== '' && !isNaN(Number(want)) && now !== '' && !isNaN(Number(now))) {
+            const diff = Number(want) - Number(now)
+            keyName = diff > 0 ? 'ArrowUp' : 'ArrowDown'
+            times = Math.abs(diff)
+          } else if (want && now.toUpperCase() !== want.toUpperCase()) {
+            keyName = 'ArrowUp'
+            times = 1
+          }
+          const at = await freshPoint(q.ref, row)
+          if (typeof at === 'string') return { ok: false, text: at }
+          const spinItems: { name: string; input: Record<string, unknown> }[] = [expect(row.index), click(...at, `the ${row.role} "${clipText(row.name, 40)}"`)]
+          if (times > 0) spinItems.push({ name: 'computer', input: { action: 'key', text: keyName, repeat: Math.min(times, 60), action_summary: `Presses ${keyName} ${times} times` } })
+          const verify = `const c = __snaprun.checkText(${row.index}, ${JSON.stringify(want)}, true); if (c !== 'ok') extra = 'TEXT-MISMATCH the field ' + c;`
+          return finish(`Set ${q.ref} to "${want}" (${times} × ${keyName || 'no key'})`, await batch([...spinItems, ...readItems(via, true, verify)]))
+        }
         if (!row.states.split(' ').includes('focused')) {
           const at = await freshPoint(q.ref, row)
           if (typeof at === 'string') return { ok: false, text: at }
@@ -1871,8 +1931,14 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
       }
       if (text) items.push({ name: 'computer', input: { action: 'type', text, action_summary: `Types "${shown}"` } })
       else if (q.clear === '1') items.push(key('backspace'))
+      // Read back what the field shows (before Return, which may clear it).
+      const typedRow = q.ref ? viaRow(via, q.ref) : undefined
+      const verify =
+        text && typedRow && typeof typedRow !== 'string' && q.submit !== '1'
+          ? `const c = __snaprun.checkText(${typedRow.index}, ${JSON.stringify(text)}, ${q.clear === '1'}); if (c !== 'ok') extra = 'TEXT-MISMATCH the field ' + c;`
+          : ''
       if (q.submit === '1') items.push(key('return'))
-      items.push(...readItems(via))
+      items.push(...readItems(via, true, verify))
       return finish(`Typed "${shown}"${into}${q.clear === '1' ? ' over the old text' : ''}${q.submit === '1' ? ' and Return' : ''}`, await batch(items))
     }
     case '/web/key':
@@ -1882,13 +1948,14 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
     case '/web/scroll': {
       const down = q.direction !== 'up' && q.direction !== 'left'
       const horizontal = q.direction === 'left' || q.direction === 'right'
-      let target = 'window'
+      // The element given, else the open panel's own scroller, else the page.
+      let target = '__snaprun.scroller()'
       if (q.ref) {
         const row = viaRow(via, q.ref)
         if (typeof row === 'string') return { ok: false, text: row }
         target = `__snaprun.els[${row.index}]`
       }
-      const amount = `${down ? '' : '-'}0.8 * ${target === 'window' ? (horizontal ? 'innerWidth' : 'innerHeight') : `${target}.${horizontal ? 'clientWidth' : 'clientHeight'}`}`
+      const amount = `${down ? '' : '-'}0.8 * ${target}.${horizontal ? 'clientWidth' : 'clientHeight'}`
       const step = `${target}.scrollBy({ ${horizontal ? 'left' : 'top'}: ${amount}, behavior: 'instant' });`
       const before = q.until
         ? `const f = __snaprun.find(${JSON.stringify(q.until)}, ${down}); if (f === 'none') { ${step} extra = 'not found yet: scrolled one step'; } else extra = f === 'visible' ? 'already on screen' : 'jumped to it';`
@@ -1910,10 +1977,10 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
         code = `location.assign(${JSON.stringify(target)}); 1`
       }
       // A browser page (the new-tab page) runs no scripts: use the tool's navigate there.
-      const scriptable = !!before && !/^(chrome|about|edge|chrome-extension|devtools):/i.test(before)
+      const scriptable = !!before && (before === 'about:blank' || !/^(chrome|about|edge|chrome-extension|devtools):/i.test(before))
       const step = scriptable ? js(code) : { name: 'navigate', input: { url: target ?? action! } }
       let r = await finish(action ? `Went ${action}` : `Asked to open ${target}`, await batch([step, ...readItems(via)]))
-      if (!r.ok && /not allowed on chrome|Navigate to a regular web page/i.test(r.text))
+      if (!r.ok && /not allowed on chrome|Navigate to a regular web page|browser page/i.test(r.text))
         r = await finish(action ? `Went ${action}` : `Asked to open ${target}`, await batch([{ name: 'navigate', input: { url: target ?? action! } }, ...readItems(via)]))
       // Say where the tab really is: a page can stay put (an upload in progress, a "Leave site?" prompt).
       const now = viaState[via].url
@@ -1965,6 +2032,43 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
       }
       return { ok: false, text: 'tabs action is list, select, new or close' }
     }
+    case '/web/drag': {
+      let sx: number, sy: number, ex: number, ey: number
+      let what = ''
+      if (q.ref) {
+        const row = viaRow(via, q.ref)
+        if (typeof row === 'string') return { ok: false, text: row }
+        const at = await freshPoint(q.ref, row)
+        if (typeof at === 'string') return { ok: false, text: at }
+        ;[sx, sy] = at
+        what = `${q.ref} ${row.role} "${clipText(row.name, 40)}"`
+      } else if (q.x && q.y) {
+        sx = Number(q.x)
+        sy = Number(q.y)
+        what = `${sx},${sy}`
+      } else return { ok: false, text: 'Give ref, or x and y, to start from.' }
+      if (q.to_ref) {
+        const row = viaRow(via, q.to_ref)
+        if (typeof row === 'string') return { ok: false, text: row }
+        ;[ex, ey] = viaPoint(via, row)
+      } else if (q.x2 && q.y2) {
+        ex = Number(q.x2)
+        ey = Number(q.y2)
+      } else {
+        ex = sx + Number(q.dx ?? 0)
+        ey = sy + Number(q.dy ?? 0)
+      }
+      const drag = {
+        name: 'computer',
+        input: {
+          action: 'left_click_drag',
+          start_coordinate: [Math.round(sx * sx_), Math.round(sy * sy_)],
+          coordinate: [Math.round(ex * sx_), Math.round(ey * sy_)],
+          action_summary: `Drags ${what}`,
+        },
+      }
+      return finish(`Dragged ${what} to ${Math.round(ex)},${Math.round(ey)}`, await batch([drag, ...readItems(via)]))
+    }
     case '/web/upload': {
       if (via === 'pane') return { ok: false, text: 'Uploading files works in your Chrome and in Snaprun\'s own Chrome, not in the browser pane.' }
       const paths = (q.paths ?? '').split('\n').filter(Boolean)
@@ -1981,7 +2085,7 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
         const el = `__snaprun.els[${row.index}]`
         items.push(
           js(
-            `(() => { const e = ${el}; const f = e && e.type === 'file' ? e : e && e.control && e.control.type === 'file' ? e.control : null; ` +
+            `(() => { __snaprun.clearUploadMarks(); const e = ${el}; const f = e && e.type === 'file' ? e : e && e.control && e.control.type === 'file' ? e.control : null; ` +
               `if (f) { f.setAttribute('aria-label', 'snaprun-upload'); return 'direct'; } ` +
               `if (!window.__snaprunArmed) { const orig = HTMLInputElement.prototype.click; const pick = HTMLInputElement.prototype.showPicker; ` +
               `const catchIt = (input) => { window.__snaprunCatch = false; input.setAttribute('aria-label', 'snaprun-upload'); if (!input.isConnected) { input.style.display = 'none'; document.body.appendChild(input); } }; ` +
@@ -1997,7 +2101,8 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
         items.push(js(`const caught = await __snaprun.waitFor(() => document.querySelector('input[aria-label="snaprun-upload"]'), 1500); window.__snaprunCatch = false; if (__snaprun.hit && __snaprun.hit !== 'ok' && __snaprun.hit !== 'none') throw new Error('MISSED: the click landed on ' + __snaprun.hit); caught ? 'caught' : 'none'`))
         how = ` through ${q.ref}`
       } else {
-        items.push(js(`(() => { const f = document.querySelector('input[type=file]'); if (!f) return 'none'; f.setAttribute('aria-label', 'snaprun-upload'); return 'marked'; })()`))
+        // The input whose accept fits the file: a video into the video input, an image into the cover's.
+        items.push(js(`__snaprun.markUpload(${JSON.stringify((paths[0] ?? '').split('/').pop() ?? '')})`))
       }
       items.push({ name: 'find', input: { query: 'snaprun-upload file input' } })
       const found = await batch(items)
@@ -2009,7 +2114,8 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
       if (!ref) return { ok: false, text: `No file input appeared${q.ref ? ` when ${q.ref} was clicked` : ' on the page'}. Try the upload button's ref, or web_snapshot.` }
       const up = await callTool($, `${VIA[via].prefix}file_upload`, { ref, paths, ...viaTab(via) })
       if (!up.ok) return { ok: false, text: `Upload failed: ${toolText(up.text)}` }
-      const r = await viaRead($, via, true)
+      // The mark has done its job: take it off, so the input reads as itself.
+      const r = await viaRead($, via, true, (await viaBatch($, via, readItems(via, true, '__snaprun.clearUploadMarks();'))).text)
       const names = paths.map(p => p.split('/').pop()).join(', ')
       return r.ok ? { ok: true, text: `Uploaded ${names}${how} (${Date.now() - t0} ms in all)\n${r.text}` } : r
     }
@@ -2114,23 +2220,41 @@ const CONTROL_ROLES = new Set([...TAPPABLE, ...TEXT_ROLES, 'select', 'slider', '
 
 /** The element a target names on this screen: a ref (e12), `role "name"`, or a
  * name. Controls first; exact name (or id) over a prefix over a part. */
+/** Names two or more elements match only by ignoring case ("Meerlume",
+ * "meerlume"): such a target is refused, not guessed. */
+let lastAmbiguous: string[] | undefined
+
 function findTarget(screen: string, target: string): Element | undefined {
+  lastAmbiguous = undefined
   const els = parseElements(screen)
   const t = target.trim()
   if (/^e\d+$/.test(t)) return els.find(e => e.ref === t)
   const m = /^([a-z]+)\s+"(.+)"$/i.exec(t)
   const role = m?.[1]?.toLowerCase()
-  const name = (m ? m[2]! : t.replace(/^"|"$/g, '')).toLowerCase()
-  const label = (e: Element) => (e.label ?? '').toLowerCase()
-  const pools = role
-    ? [els.filter(e => e.role === role)]
-    : [els.filter(e => CONTROL_ROLES.has(e.role)), els]
+  const want = m ? m[2]! : t.replace(/^"|"$/g, '')
+  const lw = want.toLowerCase()
+  const label = (e: Element) => e.label ?? ''
+  // Exact case first, then ignoring case, then a prefix, then a part.
+  const tiers: ((e: Element) => boolean)[] = [
+    e => label(e) === want || e.id === want,
+    e => label(e).toLowerCase() === lw || (e.id ?? '').toLowerCase() === lw,
+    e => label(e).startsWith(want),
+    e => label(e).toLowerCase().startsWith(lw),
+    e => label(e).includes(want),
+    e => label(e).toLowerCase().includes(lw) || (e.value ?? '').toLowerCase() === lw,
+  ]
+  const pools = role ? [els.filter(e => e.role === role)] : [els.filter(e => CONTROL_ROLES.has(e.role)), els]
   for (const pool of pools) {
-    const hit =
-      pool.find(e => label(e) === name || (e.id ?? '').toLowerCase() === name) ??
-      pool.find(e => label(e).startsWith(name)) ??
-      pool.find(e => label(e).includes(name) || (e.value ?? '').toLowerCase() === name)
-    if (hit) return hit
+    for (const [k, tier] of tiers.entries()) {
+      const hits = pool.filter(tier)
+      if (!hits.length) continue
+      const names = [...new Set(hits.map(label))]
+      if (k % 2 === 1 && names.length > 1) {
+        lastAmbiguous = names.slice(0, 5)
+        return undefined
+      }
+      return hits[0]
+    }
   }
   return undefined
 }
@@ -2331,19 +2455,33 @@ async function webSteps(
   const first = await webCall($, 'GET', '/web/snapshot', {}, browser)
   let screen = first.ok ? splitScreen(first.text).screen : ''
   const log: string[] = []
+  const via: Via | undefined = (webBrowser === 'chrome' && !chromeDirect) || webBrowser === 'pane' ? (webBrowser as Via) : undefined
   // A target may still be loading: look again for up to 3 s.
   const target = async (name: string) => {
-    const w = await waitForScreen($, screen, sc => !!findTarget(sc, name), 3000)
+    let w = await waitForScreen($, screen, sc => !!findTarget(sc, name) || !!lastAmbiguous, 3000)
     screen = w.screen
-    return findTarget(screen, name)
+    let el = findTarget(screen, name)
+    // Not on screen: it may sit in a panel that scrolls on its own; bring it into view.
+    if (!el && !lastAmbiguous && via) {
+      const r = await viaJs($, via, `__snaprun.reveal(${JSON.stringify(pageSpec(via, name))})`)
+      if (/revealed/.test(r.text)) {
+        const read = await viaRead($, via, true)
+        if (read.ok) screen = splitScreen(read.text).screen || read.text
+        el = findTarget(screen, name)
+      }
+    }
+    void w
+    return el
   }
+  const missing = (name: string) =>
+    lastAmbiguous ? `${name} matches several: ${lastAmbiguous.map(n => `"${n}"`).join(', ')} (name it exactly, case included)` : `nothing on the page matches ${name}`
   // A step that failed (its target gone or renamed): the decision model does
   // that one step from the page as it is. Never for a final action.
   const tryRepair = async (i: number, why: string): Promise<boolean> => {
     const step = steps[i]!
     const goal = stepGoal(step)
     const label = (str(step.click) ?? '').replace(/^[a-z]+\s+"/i, '').replace(/"$/, '')
-    if (!repair || !goal || FINAL_ACTION.test(label) || signal?.aborted) return false
+    if (!repair || !goal || FINAL_ACTION.test(label) || signal?.aborted || /ambiguous|matches several/.test(why)) return false
     log.push(`${i + 1}. ${describeStep(step)}: ${why}; asking ${repair.decider.name} to do this step`)
     $.ui.status(`Snaprun: repairing step ${i + 1}`)
     const r = await runGoal($, {
@@ -2368,7 +2506,6 @@ async function webSteps(
   }
   // Through the extension or the pane, runs of steps that need no real input
   // go to the page script in one call each (~0.1–0.3 s a step instead of ~1 s).
-  const via: Via | undefined = (webBrowser === 'chrome' && !chromeDirect) || webBrowser === 'pane' ? (webBrowser as Via) : undefined
   const pageOp = (step: StepSpec): Record<string, unknown> | undefined => {
     if (!via) return undefined
     const s = (k: string) => str(step[k])
@@ -2387,7 +2524,7 @@ async function webSteps(
     if (s('scroll_to')) return { op: 'scroll_to', text: s('scroll_to') }
     return undefined
   }
-  const fallbackWhy = new Set(['no-effect', 'failed', 'type-failed', 'covered', 'offscreen', 'no-pick'])
+  const fallbackWhy = new Set(['no-effect', 'failed', 'type-failed', 'covered', 'offscreen', 'no-pick', 'needs-real'])
   let forceReal = -1 // a step the page script could not do: run it with real input
   let stale = false // in-page steps skipped reads: read before a real-input step
   for (let i = 0; i < steps.length; ) {
@@ -2453,11 +2590,11 @@ async function webSteps(
       const el = await target(s('click')!)
       r = el
         ? await webCall($, 'POST', '/web/click', { ref: el.ref, force: step.force === true ? '1' : undefined })
-        : { ok: false, text: `nothing on the page matches ${s('click')}` }
+        : { ok: false, text: missing(s('click')!) }
     } else if (step.type !== undefined) {
       const into = s('into')
       const el = into ? await target(into) : undefined
-      if (into && !el) r = { ok: false, text: `nothing on the page matches ${into}` }
+      if (into && !el) r = { ok: false, text: missing(into) }
       else
         r = await webCall($, 'POST', '/web/type', {
           ref: el?.ref,
@@ -2474,7 +2611,7 @@ async function webSteps(
     } else if (step.upload !== undefined) {
       const via = s('via')
       const el = via ? await target(via) : undefined
-      if (via && !el) r = { ok: false, text: `nothing on the page matches ${via}` }
+      if (via && !el) r = { ok: false, text: missing(via) }
       else r = await webCall($, 'POST', '/web/upload', { ref: el?.ref, paths: list('upload').join('\n') })
     } else if (s('navigate')) {
       r = await webCall($, 'POST', '/web/navigate', { url: s('navigate') })
@@ -2485,8 +2622,9 @@ async function webSteps(
     } else if (s('scroll_to')) {
       r = await webCall($, 'POST', '/web/scroll', { until: s('scroll_to') })
     } else if (s('wait_for') || s('expect')) {
-      const text = (s('wait_for') ?? s('expect'))!.toLowerCase()
-      const w = await waitForScreen($, screen, sc => sc.toLowerCase().includes(text), s('wait_for') ? Number(step.timeout_ms) || 8000 : 1000)
+      // Case counts: "Post to Meerlume" is not "Post to meerlume".
+      const text = (s('wait_for') ?? s('expect'))!
+      const w = await waitForScreen($, screen, sc => sc.includes(text), s('wait_for') ? Number(step.timeout_ms) || 8000 : 1000)
       screen = w.screen
       r = w.ok ? { ok: true, text: '' } : { ok: false, text: `the page does not show "${s('wait_for') ?? s('expect')}"` }
     } else {
@@ -2539,6 +2677,8 @@ async function webSteps(
 // decision model for that step alone, and the saved flow is patched.
 
 let recording: { name: string; steps: StepSpec[] } | undefined
+/** The recording last saved: save can run again on it (with more vars or drops). */
+let lastRecording: { name: string; steps: StepSpec[] } | undefined
 
 /** A target the replay can find again: role and name from the screen it was acted on. */
 function targetName(screen: string, ref: string | undefined): string | undefined {
@@ -2616,8 +2756,14 @@ async function runRecord($: EngineInterface, input: Record<string, unknown>): Pr
       return {
         result: `Recording flow "${name}": every successful browser action from now on (single tools, web_pick, web_steps, web_do) is kept as a step. When the task is done, web_record save with vars naming the day's values (caption, video path, countries list, time).`,
       }
+    case 'steps': {
+      const rec = recording ?? lastRecording
+      if (!rec) return { deny: 'Nothing is being recorded.' }
+      return { result: `${recording ? 'Recording' : 'Last saved recording'} "${rec.name}":\n${rec.steps.map((st, i) => `${i + 1}. ${describeStep(st)}`).join('\n')}` }
+    }
     case 'save': {
-      if (!recording) return { deny: 'Nothing is being recorded: web_record start first.' }
+      const rec = recording ?? lastRecording
+      if (!rec) return { deny: 'Nothing is being recorded: web_record start first.' }
       let vars: unknown = input.vars
       if (typeof vars === 'string') {
         try {
@@ -2626,16 +2772,32 @@ async function runRecord($: EngineInterface, input: Record<string, unknown>): Pr
           vars = {}
         }
       }
-      const saveName = name ?? recording.name
-      const steps = templatize(recording.steps, (vars ?? {}) as Record<string, unknown>)
+      const saveName = name ?? rec.name
+      // drop: step numbers to leave out (attempts that went nowhere).
+      const drop = new Set((Array.isArray(input.drop) ? input.drop : []).map(Number))
+      const kept = rec.steps.filter((_, i) => !drop.has(i + 1))
+      const steps = templatize(kept, (vars ?? {}) as Record<string, unknown>)
+      // Values that likely change per run but have no var: long texts, dates, times.
+      const literals = new Set<string>()
+      for (const st of steps) {
+        for (const v of Object.values(st)) {
+          if (typeof v !== 'string' || v.includes('{{')) continue
+          if (v.length > 40) literals.add(v.slice(0, 60))
+          for (const d of v.matchAll(/\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,?\s+[A-Z][a-z]{2,8}\s+\d{1,2}\b|\b[A-Z][a-z]{2,8}\s+\d{1,2}(?:,\s*\d{4})?\b|\b\d{1,2}\/\d{1,2}\/\d{2,4}\b|\b\d{1,2}:\d{2}\s*(?:AM|PM)?/g))
+            literals.add(d[0])
+        }
+      }
+      const suggest = literals.size ? `\nThese values stay fixed in the flow; if they change per run, run save again (same recording) with vars for them: ${[...literals].slice(0, 8).map(l => JSON.stringify(l)).join(', ')}.` : ''
       await $.store.set(`flow:${saveName}`, { steps, vars: Object.keys((vars ?? {}) as object), savedAt: new Date().toISOString() })
+      lastRecording = rec
       recording = undefined
       return {
-        result: `Saved flow "${saveName}" (${steps.length} steps). Replay it in one call: web_steps flow "${saveName}" with vars ${JSON.stringify(Object.keys((vars ?? {}) as object))}.\n${steps.map((st, i) => `${i + 1}. ${describeStep(st)}`).join('\n')}`,
+        result: `Saved flow "${saveName}" (${steps.length} steps). Replay it in one call: web_steps flow "${saveName}" with vars ${JSON.stringify(Object.keys((vars ?? {}) as object))}.\n${steps.map((st, i) => `${i + 1}. ${describeStep(st)}`).join('\n')}${suggest}`,
       }
     }
     case 'discard':
       recording = undefined
+      lastRecording = undefined
       return { result: 'Recording discarded.' }
     case 'show': {
       if (!name) return { deny: 'Give name.' }
@@ -3001,13 +3163,15 @@ export const register: Register = (on, options) => {
         'action from then on (web_click, web_type, web_pick, web_upload, web_navigate, web_steps, web_do) as a step ' +
         'targeted by role and name; save (with vars) turns the day\'s values into placeholders, e.g. vars ' +
         '{"caption": "<the exact caption typed>", "video": "/abs/clip.mp4", "countries": ["Albania", "Austria"]}, ' +
-        'and stores the flow. Next time: web_steps flow "<name>" with new vars, one call. list, show, delete and ' +
-        'discard manage flows.',
+        'and stores the flow; steps shows what was recorded and drop leaves out steps by number. It suggests vars for ' +
+        'long texts and dates left fixed. Next time: web_steps flow "<name>" with new vars, one call. list, show, ' +
+        'delete and discard manage flows.',
       inputSchema: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['start', 'save', 'discard', 'list', 'show', 'delete'] },
+          action: { type: 'string', enum: ['start', 'steps', 'save', 'discard', 'list', 'show', 'delete'] },
           name: { type: 'string' },
+          drop: { type: 'array', items: { type: 'number' }, description: 'For save: step numbers (from steps) to leave out, e.g. attempts that went nowhere.' },
           vars: { type: 'object', description: 'For save: placeholder name to the literal value (or list) used in this run.' },
         },
         required: ['action'],
@@ -3192,7 +3356,8 @@ export const register: Register = (on, options) => {
           { ...route.query, settle: input.settle === false ? '0' : undefined },
           str(input.browser),
         )
-        if (ok && spec.method === 'POST') record(stepFor(route.path, route.query, before))
+        // A step that changed nothing the page shows is not part of the flow.
+        if (ok && spec.method === 'POST' && splitScreen(text).screen !== before) record(stepFor(route.path, route.query, before))
         return ok ? { result: text } : { deny: text }
       } catch (error) {
         return { deny: String(error instanceof Error ? error.message : error) }
