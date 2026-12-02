@@ -11,7 +11,7 @@
 // (aria-labelledby, aria-label, <label>, alt, text, title, placeholder).
 (() => {
   // Bump with every change: a page holding an older copy gets this one.
-  const VERSION = 15;
+  const VERSION = 16;
   if (window.__snaprun && window.__snaprun.version === VERSION) return;
   // loadId: a new one per document, so the mod knows when a page has loaded since its last screenshot.
   const S = (window.__snaprun = { version: VERSION, els: [], last: performance.now(), loadId: Math.random().toString(36).slice(2, 9) });
@@ -391,7 +391,8 @@
     }
     rows.sort((a, b) => (Math.abs(a[6] - b[6]) < 4 ? a[5] - b[5] : a[6] - b[6]));
     const de = document.documentElement;
-    const out = { url: location.href, title: document.title, rows, above, below, covered, frames, vw, vh, modal: !!modal, load: S.loadId,
+    // hidden: Chrome shows another tab; real clicks and keys don't land here.
+    const out = { url: location.href, title: document.title, rows, above, below, covered, frames, vw, vh, modal: !!modal, load: S.loadId, hidden: document.visibilityState === 'hidden',
       scrollY: Math.round(scrollY), scrollH: Math.round(de.scrollHeight), ms: performance.now() - t0 };
     if (scratch) Object.defineProperty(out, 'els', { value: els, enumerable: false });
     return out;
@@ -776,6 +777,15 @@
     if (a && b && !isNaN(a) && !isNaN(b) && Number(a) === Number(b)) return 'ok';
     if (clear ? a === b : a.includes(b)) return 'ok';
     return 'shows "' + cut(a, 80) + '"';
+  };
+
+  // After a repair: does the field named by spec show the text?
+  S.verifyTyped = (spec, text) => {
+    const el = S.locate(spec);
+    if (!el) return 'missing';
+    const field = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
+    const shows = flat(field ? el.value : el.innerText || '');
+    return shows.includes(flat(text)) ? 'ok' : 'shows "' + cut(shows, 80) + '"';
   };
 
   // A field the page script must not type into: rich editors (contenteditable,

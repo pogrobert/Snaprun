@@ -259,6 +259,27 @@ Left as they are:
 - **An app that shows a typed value but keeps another** (LinkedIn's time field against its summary line). A field read-back can't see that; an `expect` on the summary does.
 - **Spin-field stepping** is in the extension route only, not yet in Snaprun's own Chrome or the direct connection.
 
+## Background tabs and changed captions (Dec 6 field report, 2026-12-02)
+
+**Background tabs.**
+- Tabs opened through Claude in Chrome (`web_tabs new`) stay in the background, and the extension has no way to bring a tab to the front.
+- Real clicks don't land in a background tab, scaled or not; tested.
+- The page can't tell: the extension makes every tab report `visibilityState: "visible"` and `hasFocus: true`.
+- So before a real-input action (click, type, key, upload, drag), Snaprun asks the extension which tab Chrome shows (`selectedTabId`, rechecked at most every 3 s). On a background tab it then:
+  - clicks, types plain fields and presses keys inside the page;
+  - uploads by pressing the upload button inside the page, which also works in front tabs and now comes first;
+  - refuses, with the reason, final actions (Schedule, Post…), typing into rich editors or spin fields, and drags.
+- The listing says when a tab is in the background, and Claude's guidance says to do one post at a time in the front tab.
+- Tested in a background tab: an in-page click opened a dialog, an upload through its button went to the right input, and typing into a rich editor was refused with the reason.
+
+**A caption the page replaces later.**
+- TikTok put the video's filename over the caption when the upload finished.
+- At the end of a `web_steps` run, every field it typed into is read again. One that no longer shows its text fails the run and says what it shows now.
+- A repaired typing step counts only if the field shows the text after the repair.
+- Tested with a page that replaces the caption after a click: the run failed with "the field now shows NailsNative".
+
+**Errors** show the failing batch item's own message, not the other items' output (an "armed" from an earlier item had appeared as the error).
+
 ## web_do runs (Opus deciding)
 
 - **The person's Chrome, through the extension:** two goals (open HN "new", then the first story's comments), 2 actions and 4 decisions, 6.4 s in all.
