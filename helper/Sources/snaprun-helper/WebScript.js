@@ -11,7 +11,7 @@
 // (aria-labelledby, aria-label, <label>, alt, text, title, placeholder).
 (() => {
   // Bump with every change: a page holding an older copy gets this one.
-  const VERSION = 19;
+  const VERSION = 20;
   if (window.__snaprun && window.__snaprun.version === VERSION) return;
   // loadId: a new one per document, so the mod knows when a page has loaded since its last screenshot.
   const S = (window.__snaprun = { version: VERSION, els: [], last: performance.now(), loadId: Math.random().toString(36).slice(2, 9) });
@@ -131,7 +131,13 @@
         c.querySelectorAll('select,textarea,option').forEach((x) => x.remove());
         return c.textContent;
       }).join(' ') : '';
-      const given = flat(labels) || flat(el.placeholder) || flat(el.getAttribute('aria-placeholder')) || flat(el.title);
+      let given = flat(labels) || flat(el.placeholder) || flat(el.getAttribute('aria-placeholder')) || flat(el.title);
+      // A file input laid over a button (opacity 0, TikTok's "Upload cover"): the button's name.
+      if (!given && t === 'INPUT' && el.type === 'file') {
+        const r = el.getBoundingClientRect();
+        const under = r.width * r.height >= 4 ? el.ownerDocument.elementsFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2).find((n) => n !== el && !n.contains(el) && flat(n.innerText)) : null;
+        if (under) given = cut(flat(under.innerText), 60);
+      }
       return given || (['checkbox', 'switch', 'radio'].includes(role) ? rowText(el) : '');
     }
     if (t === 'IMG') return flat(el.alt || el.title);
@@ -758,10 +764,19 @@
   // Closes what is open (a dropdown, a menu) the way a person would: Escape
   // on the focused element, then focus moved away.
   // What is open: expanded controls, shown lists and menus, dialogs.
+  // Popups open now: expanded controls, shown lists and menus, popovers.
+  // Dialogs don't count: dismiss never closes one (YouTube's upload dialog
+  // closes into a draft on Escape).
   const openThings = () => {
     let n = 0;
-    for (const el of document.querySelectorAll('[aria-expanded="true"],[role=listbox],[role=menu],[role=dialog],[role=alertdialog],dialog[open],[popover]'))
-      if (el.checkVisibility() && el.getBoundingClientRect().height > 0 && (el.getAttribute('aria-expanded') === 'true' || el.tagName === 'DIALOG' || !el.hasAttribute('aria-expanded'))) n++;
+    for (const el of document.querySelectorAll('[aria-expanded="true"],[role=listbox],[role=menu],[popover],[role=dialog]:not([aria-modal="true"])')) {
+      if (!el.checkVisibility()) continue;
+      const r = el.getBoundingClientRect();
+      if (r.height <= 0) continue;
+      // A small non-modal dialog is a popup (Meta's "Post to"); a big one is a page's dialog.
+      if (el.getAttribute('role') === 'dialog' && (el.tagName === 'DIALOG' || r.width * r.height > innerWidth * innerHeight * 0.4)) continue;
+      n++;
+    }
     return n;
   };
   S.openCount = openThings;
@@ -776,10 +791,10 @@
   // 'ok' when something closed, 'no-effect' (a modal <dialog> wants a real Escape).
   S.dismissAll = async () => {
     const before = openThings();
+    // Nothing open: no Escape, which would close the dialog it is in.
+    if (!before) return 'ok';
     S.dismiss();
     await frame(); await frame();
-    const dlg = [...document.querySelectorAll('dialog[open]')].filter((d) => d.matches(':modal')).pop();
-    if (before && openThings() >= before && dlg && dlg.requestClose) { dlg.requestClose(); await frame(); }
     if (before && openThings() >= before) {
       const b = document.body;
       const base = { bubbles: true, cancelable: true, composed: true, clientX: 1, clientY: innerHeight - 1, view: window, button: 0 };
@@ -790,7 +805,7 @@
       b.dispatchEvent(new MouseEvent('click', base));
       await frame(); await frame();
     }
-    return !before || openThings() < before ? 'ok' : 'no-effect';
+    return openThings() < before ? 'ok' : 'no-effect';
   };
 
   // ---- Acting inside the page (through the extension or the pane) ----------
@@ -838,6 +853,8 @@
       if (!hits.length) continue;
       const names = [...new Set(hits.map((c) => c.name))];
       if (t % 2 === 1 && names.length > 1) return { ambiguous: names.slice(0, 5) };
+      // The same exact name on two elements (calendar days "8"): refused too.
+      if (t < 2 && hits.length > 1 && new Set(hits.map((c) => c.el || c.row)).size > 1) return { ambiguous: [names[0] + ' (' + hits.length + ' of them: use a ref)'] };
       return { hit: hits[0] };
     }
     return {};
@@ -1016,12 +1033,15 @@
     const da = a.replace(/\D/g, ''), db = b.replace(/\D/g, '');
     return clear && db.length >= 6 && da === db && !/[a-z]/i.test(b);
   };
+  // Everything a field can be said to show: its text, and for a spin field
+  // the value it keeps in ARIA (Meta's hours, minutes and AM/PM).
+  const shownAll = (el) => [shownText(el), flat(el.getAttribute('aria-valuetext') || ''), flat(el.getAttribute('aria-valuenow') || '')].filter((v, k) => v || k === 0);
+  const showsText = (el, text, clear) => shownAll(el).some((v) => sameText(v, text, clear));
   // After a repair: does the field named by spec show the text?
   S.verifyTyped = (spec, text, clear) => {
     const el = S.locate(spec);
     if (!el) return 'missing';
-    const shows = shownText(el);
-    return sameText(shows, text, clear) ? 'ok' : 'shows "' + cut(shows, 80) + '"';
+    return showsText(el, text, clear) ? 'ok' : 'shows "' + cut(shownText(el), 80) + '"';
   };
   // Every field typed into, by element (a field named by its placeholder is
   // renamed by the typing): text and whether it replaced the old text.
@@ -1039,7 +1059,7 @@
       if (!el) { out.push([i, 'gone']); return; }
       const shows = shownText(el);
       // A dropdown's choice may be longer than what was asked ("2:00" chose "2:00 PM").
-      const ok = el.tagName === 'SELECT' ? shows.toLowerCase().includes(flat(text).toLowerCase()) : sameText(shows, text, clear);
+      const ok = el.tagName === 'SELECT' ? shows.toLowerCase().includes(flat(text).toLowerCase()) : showsText(el, text, clear);
       if (!ok) out.push([i, 'shows "' + cut(shows, 80) + '"']);
     });
     return JSON.stringify(out);
@@ -1331,6 +1351,38 @@
     return 'armed';
   };
   S.disarmUpload = () => { window.__snaprunCatch = false; return 'disarmed'; };
+
+  // The file input an upload button stands for, found without clicking:
+  // 'direct', the button itself, its label, an input inside it or one laid
+  // over it (transparent, as TikTok's cover button has); 'near', the one
+  // input fitting the file in the closest box around the button.
+  S.fileInputFor = (i, fileName, stage) => {
+    const el = S.els[i];
+    if (!el || !el.isConnected) return 'none';
+    const isFile = (n) => n && n.tagName === 'INPUT' && n.type === 'file';
+    const mark = (f) => { S.clearUploadMarks(); f.setAttribute('aria-label', 'snaprun-upload'); return 'caught'; };
+    if (stage === 'direct') {
+      if (isFile(el)) return mark(el);
+      if (el.control && isFile(el.control)) return mark(el.control);
+      const lab = el.closest && el.closest('label');
+      if (lab && isFile(lab.control)) return mark(lab.control);
+      const inner = el.querySelector && el.querySelector('input[type=file]');
+      if (inner) return mark(inner);
+      const r = shownRect(el);
+      const doc = el.ownerDocument;
+      for (const n of doc.elementsFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2)) {
+        if (isFile(n)) return mark(n);
+        if (n.tagName === 'LABEL' && isFile(n.control)) return mark(n.control);
+      }
+      return 'none';
+    }
+    for (let p = el.parentElement, k = 0; p && k < 8; p = p.parentElement, k++) {
+      const fit = [...p.querySelectorAll('input[type=file]')].filter((f) => fits(f, fileName));
+      if (fit.length === 1) return mark(fit[0]);
+      if (fit.length > 1) return 'none';
+    }
+    return 'none';
+  };
 
   S.clearUploadMarks = () => document.querySelectorAll('input[aria-label="snaprun-upload"]').forEach((i) => i.removeAttribute('aria-label'));
   S.markUpload = (fileName) => {

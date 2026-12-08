@@ -341,6 +341,20 @@ Not done:
 - a role=dialog without aria-modal is not treated as modal;
 - recorded flows don't suggest vars for `expect` texts that hold a var's value.
 
+## One tab, schedule as you go (Dec 8 field report)
+
+Dec 8 with Snaprun took 14.5 min and about 45 calls for 8 posts. Dec 9 with the extension alone took 14.3 min and about 75 calls. Fixes:
+
+- **Spin fields are checked by the value they keep in ARIA.** Meta's hours, minutes and AM/PM fields hold their value in `aria-valuenow`/`aria-valuetext`. The end-of-run check had read the input's text and failed runs whose values were right, which also blocked `save_as`.
+- **Upload buttons are never clicked for real.** A real click on a picker opener can open Finder's file dialog. Snaprun now finds the file input without one, in this order:
+  - the button itself, its label, or an input inside it or laid over it (TikTok's "Upload cover" is a transparent input over the button, now listed under the button's name);
+  - then the button pressed inside the page, with the catch armed;
+  - then the one input in the box around the button that fits the file.
+- **A ref gone stale in steps** (the page was read again after a `scroll_to`) is looked up by the role and name it had.
+- **Two elements with the same exact name are refused, not guessed.** For example, the day "8" of two months in a calendar. The error asks for a ref.
+- **`web_tabs new` makes a new Snaprun tab group** when the old one was closed.
+- **`dismiss` closes popups only:** lists, menus, popovers and small non-modal dialogs. With none open it sends no Escape, because Escape would close the dialog it is in (YouTube's upload dialog closes into a draft). `web_type`'s description now says so.
+
 ## web_do runs (Opus deciding)
 
 - **The person's Chrome, through the extension:** two goals (open HN "new", then the first story's comments), 2 actions and 4 decisions, 6.4 s in all.

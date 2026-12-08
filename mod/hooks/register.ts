@@ -324,7 +324,9 @@ const WEB_TOOLS: {
       "Types into the browser. With `ref`, clicks that field first; on a native dropdown (role select) it chooses the " +
       'option whose text matches. `clear` replaces what the field holds; `submit` presses Return after. Or give `key` ' +
       'alone to press one key: return, tab, shift+tab, escape, delete, space, up, down, left, right, page_up, ' +
-      'page_down, home, end. Returns the settled page.',
+      'page_down, home, end, or dismiss (closes an open dropdown, menu or popover, and does nothing when none is ' +
+      'open). Escape also closes the dialog it is in (YouTube\'s upload dialog closes into a draft): to close a ' +
+      'dropdown inside a dialog use dismiss. Returns the settled page.',
     method: 'POST',
     properties: {
       text: { type: 'string' },
@@ -392,8 +394,9 @@ const WEB_TOOLS: {
     name: 'web_upload',
     description:
       'Uploads local files (absolute paths) to the page, without opening a file picker: through the upload ' +
-      'button `ref` (the click is caught where the page opens its picker), into the file input `ref`, or with no ' +
-      "ref into the page's file input. Returns the settled page; big videos may still be processing on the site.",
+      'button `ref` (pressed inside the page, never with a real click, and the input it opens is caught), into the ' +
+      "file input `ref`, or with no ref into the page's file input that fits the file (a video into the video " +
+      'input, an image into the cover\'s). Returns the settled page; big videos may still be processing on the site.',
     method: 'POST',
     properties: {
       paths: { type: 'array', items: { type: 'string' }, description: 'Absolute paths of the files.' },
@@ -1716,9 +1719,12 @@ function viaListing(via: Via, d: PageData): string {
   if (s.hidden) lines.push('(this tab is in the background: Snaprun acts inside the page here; steps that need real input, such as a final Schedule or Post click, wait until the tab is in front)')
   if (d.partial) lines.push(`(partial read: ${d.partial.got} of ${d.partial.total} characters arrived; elements after the last line are missing)`)
   if (d.withheld) lines.push(`(${d.withheld} line${d.withheld === 1 ? '' : 's'} withheld by Claude in Chrome: it blocks text that looks like query or cookie data)`)
-  if (d.vw === 0) lines.push('(the page has no size: the browser pane is hidden; show it, or use browser "own")')
+  if (d.vw === 0) lines.push('(the page has no size: the browser pane is hidden and could not be given a size; show it, or use browser "own")')
   return lines.join('\n') + '\n'
 }
+
+/** Whether Snaprun gave the hidden pane's tab a size (once a session). */
+let paneSized = false
 
 /** Reads the page, after `first` (a batch's output ending with a read) when given,
  * installing the page script on a new page and waiting out navigations, for
@@ -1762,6 +1768,16 @@ async function viaRead(
         result = assemble(total, parts, true)
       } else {
         result = assemble(total, parts)
+      }
+    }
+    // The pane is hidden (the page has no size, so nothing can be seen or
+    // clicked): give its tab a size of its own, once, and read again.
+    if (result.kind === 'page' && via === 'pane' && result.data.vw === 0 && !paneSized) {
+      paneSized = true
+      const sized = await callTool($, 'mcp__Claude_Browser__resize_window', { width: 1280, height: 900 })
+      if (sized.ok) {
+        settle = true
+        continue
       }
     }
     if (result.kind === 'page') return page(result.data)
@@ -2109,8 +2125,15 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
         const after = await viaRead($, via, false)
         return after.ok ? { ok: true, text: `Pressed ${q.name} inside the page (background tab) (${Date.now() - t0} ms)\n${after.text}` } : after
       }
-      if ((q.name ?? '').toLowerCase() === 'dismiss')
-        return finish('Dismissed what was open', await batch([key('escape'), ...readItems(via, true, '__snaprun.dismiss();')]))
+      if ((q.name ?? '').toLowerCase() === 'dismiss') {
+        // Nothing open: no Escape (it would close the dialog it is in, as YouTube's upload dialog).
+        const d = await batch([js(`if (window.__snaprun && __snaprun.openCount && !__snaprun.openCount()) throw new Error('NOTHING-OPEN'); 1`), key('escape'), ...readItems(via, true, '__snaprun.dismiss();')])
+        if (/NOTHING-OPEN/.test(d.text)) {
+          const now = await viaRead($, via, false)
+          return now.ok ? { ok: true, text: `Nothing was open to dismiss (no Escape sent)\n${now.text}` } : now
+        }
+        return finish('Dismissed what was open', d)
+      }
       return finish(`Pressed ${q.name ?? ''}`, await batch([js('window.__snaprun && __snaprun.base && __snaprun.base(); 1'), key(q.name ?? 'return'), ...readItems(via)]))
     case '/web/scroll': {
       const down = q.direction !== 'up' && q.direction !== 'left'
@@ -2190,6 +2213,14 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
         const r = await viaRead($, via, true)
         return r.ok ? { ok: true, text: `Switched to tab ${index}\n${r.text}` } : r
       }
+      if (action === 'new' && via === 'chrome' && tabs.length === 0) {
+        // The group was closed: the extension makes a new one with a tab in it.
+        setTab(via, undefined)
+        const noTab = await viaEnsureTab($, via)
+        if (noTab) return { ok: false, text: noTab }
+        if (q.url) return finish(`Opened a new tab on ${q.url} (in a new Snaprun tab group)`, await batch([{ name: 'navigate', input: { url: q.url } }, ...readItems(via)]))
+        return { ok: true, text: 'Opened a new tab (in a new Snaprun tab group)\n' }
+      }
       if (action === 'new') {
         const created = await callTool($, `${VIA[via].prefix}${via === 'chrome' ? 'tabs_create_mcp' : 'tabs_create'}`, via === 'chrome' ? {} : { foreground: true })
         if (!created.ok) return { ok: false, text: toolText(created.text) }
@@ -2259,36 +2290,24 @@ async function viaRouteOnce($: EngineInterface, via: Via, path: string, q: Query
       if (q.ref) {
         const row = viaRow(via, q.ref)
         if (typeof row === 'string') return { ok: false, text: row }
-        const el = `__snaprun.els[${row.index}]`
-        // The ref is the file input (or labels it): mark it. Else arm the
-        // catch (no OS file picker can open: see armUpload) and press the
-        // button inside the page, which works in background tabs too.
+        const fileName = JSON.stringify((paths[0] ?? '').split('/').pop() ?? '')
+        // The file input the button stands for, without any real click (a
+        // real click on a picker opener can open Finder's file dialog): the
+        // button itself, its label, an input inside it or laid over it; else
+        // the catch armed (see armUpload) and the button pressed inside the
+        // page; else the one input fitting the file in the box around it.
         const first = await viaBatch($, via, [
+          js(`__snaprun.fileInputFor(${row.index}, ${fileName}, 'direct') === 'caught' ? 'caught' : __snaprun.armUpload()`),
           js(
-            `(() => { const e = ${el}; const f = e && e.type === 'file' ? e : e && e.control && e.control.type === 'file' ? e.control : null; ` +
-              `if (f) { __snaprun.clearUploadMarks(); f.setAttribute('aria-label', 'snaprun-upload'); return 'caught'; } return __snaprun.armUpload(); })()`,
+            `${marked} ? 'caught' : (await __snaprun.press(__snaprun.els[${row.index}]), (await __snaprun.waitFor(() => ${marked}, 1500)) ? 'caught' : ` +
+              `(__snaprun.disarmUpload(), __snaprun.fileInputFor(${row.index}, ${fileName}, 'near')))`,
           ),
-          js(`${marked} ? 'caught' : (await __snaprun.press(${el}), (await __snaprun.waitFor(() => ${marked}, 1500)) ? 'caught' : 'none')`),
         ])
         if (!/caught/.test(first.text)) {
-          // The page ignored a click inside it: a real click, with the catch
-          // still armed, so the picker is caught here too. Only in the tab in
-          // front, which a background tab is brought to first.
-          if (st.hidden && !(await chromeFront($))) {
-            await viaJs($, via, '__snaprun.disarmUpload()')
-            return { ok: false, text: `Uploading through ${q.ref}: the button ignored a click inside the page, and this tab is in the background, where real clicks miss. Switch to it in Chrome first.` }
-          }
-          const at = await freshPoint(q.ref, row)
-          if (typeof at === 'string') return { ok: false, text: at }
-          const second = await batch([
-            js('__snaprun.armUpload()'),
-            expect(row.index),
-            click(...at, `the ${row.role} "${clipText(row.name, 40)}"`),
-            js(`const caught = await __snaprun.waitFor(() => ${marked}, 1500); __snaprun.disarmUpload(); if (__snaprun.hit && __snaprun.hit !== 'ok' && __snaprun.hit !== 'none') throw new Error('MISSED: the click landed on ' + __snaprun.hit); caught ? 'caught' : 'none'`),
-          ])
-          if (!/caught/.test(second.text)) {
-            await viaJs($, via, '__snaprun.disarmUpload()')
-            return { ok: false, text: `No file input appeared when ${q.ref} was clicked, and no file picker was opened. Try another upload button, or web_upload with no ref to use the page's file input that fits the file.` }
+          await viaJs($, via, '__snaprun.disarmUpload()')
+          return {
+            ok: false,
+            text: `No file input came with ${q.ref} (pressed inside the page; no real click, so no file dialog opened). Try web_upload with no ref (the page's file input that fits the file), or the ref of another upload button.`,
           }
         }
         how = ` through ${q.ref}`
@@ -2442,6 +2461,11 @@ function findTarget(screen: string, target: string): Element | undefined {
       const names = [...new Set(hits.map(label))]
       if (k % 2 === 1 && names.length > 1) {
         lastAmbiguous = names.slice(0, 5)
+        return undefined
+      }
+      // The same exact name on two elements (calendar days "8"): refused, with their refs.
+      if (k < 2 && hits.length > 1) {
+        lastAmbiguous = hits.slice(0, 5).map(e => `${e.ref} ${e.role} ${label(e)}`)
         return undefined
       }
       return hits[0]
@@ -2719,7 +2743,11 @@ async function webSteps(
   namedRun = { steps, named: namedSteps }
   // A target may still be loading: look again for up to 3 s. One that sits
   // off screen in a panel that scrolls on its own is brought into view first.
-  const target = async (name: string) => {
+  const target = async (given: string, i: number, key: string) => {
+    // A ref that is gone (the page was read again) is looked up by the role and name it had.
+    const alt = str(namedSteps[i]?.[key])
+    let name = given
+    if (/^e\d+$/.test(given.trim()) && alt && alt !== given && screen && !findTarget(screen, given)) name = alt
     let el = screen ? findTarget(screen, name) : undefined
     if (!el && !lastAmbiguous && via) {
       const r = await viaJs($, via, `__snaprun.reveal(${JSON.stringify(pageSpec(via, name))})`)
@@ -2736,7 +2764,9 @@ async function webSteps(
     return el
   }
   const missing = (name: string) =>
-    lastAmbiguous ? `${name} matches several: ${lastAmbiguous.map(n => `"${n}"`).join(', ')} (name it exactly, case included)` : `nothing on the page matches ${name}`
+    lastAmbiguous
+      ? `${name} matches several: ${lastAmbiguous.map(n => (/^e\d+ /.test(n) ? n : `"${n}"`)).join(', ')} (${lastAmbiguous.some(n => /^e\d+ |of them/.test(n)) ? 'same name: give the ref' : 'name it exactly, case included'})`
+      : `nothing on the page matches ${name}`
   // A step that failed (its target gone or renamed): the decision model does
   // that one step from the page as it is. Never for a final action.
   const tryRepair = async (i: number, why: string): Promise<boolean> => {
@@ -2887,13 +2917,13 @@ async function webSteps(
     const s = (k: string) => str(step[k])
     const list = (k: string) => (Array.isArray(step[k]) ? (step[k] as unknown[]).filter((x): x is string => typeof x === 'string') : s(k) ? [s(k)!] : [])
     if (s('click')) {
-      const el = await target(s('click')!)
+      const el = await target(s('click')!, i, 'click')
       r = el
         ? await webCall($, 'POST', '/web/click', { ref: el.ref, force: step.force === true ? '1' : undefined })
         : { ok: false, text: missing(s('click')!) }
     } else if (step.type !== undefined) {
       const into = s('into')
-      const el = into ? await target(into) : undefined
+      const el = into ? await target(into, i, 'into') : undefined
       if (into && !el) r = { ok: false, text: missing(into) }
       else
         r = await webCall($, 'POST', '/web/type', {
@@ -2910,7 +2940,7 @@ async function webSteps(
       r = await webPick($, s('into') ?? '', list('pick'))
     } else if (step.upload !== undefined) {
       const via = s('via')
-      const el = via ? await target(via) : undefined
+      const el = via ? await target(via, i, 'via') : undefined
       if (via && !el) r = { ok: false, text: missing(via) }
       else r = await webCall($, 'POST', '/web/upload', { ref: el?.ref, paths: list('upload').join('\n') })
     } else if (s('navigate')) {
